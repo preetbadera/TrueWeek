@@ -1014,6 +1014,7 @@ function PlannerWorkspaceLoaded({
                       schedule={workspace.schedule}
                       fixedCommitments={workspace.fixedCommitments}
                       restDays={restDays}
+                      cutoff={workspace.cutoff}
                       isGenerating={isGenerating}
                       onGenerate={handleGeneratePlan}
                       onLoadSample={handleLoadSampleWeek}
@@ -1033,6 +1034,7 @@ function PlannerWorkspaceLoaded({
                         schedule={workspace.schedule}
                         fixedCommitments={workspace.fixedCommitments}
                         restDays={restDays}
+                        cutoff={workspace.cutoff}
                         isGenerating={isGenerating}
                         onGenerate={handleGeneratePlan}
                         onLoadSample={handleLoadSampleWeek}

@@ -36,9 +36,11 @@ import type {
   PriorProgressTotals,
   ScheduledSession,
   SchedulerInput,
+  SchedulingCutoff,
   ShortfallItem,
   ShortfallReason,
   TargetMode,
+  TemporaryBlockedInterval,
   TimeOfDayPreference,
   TimeRange,
   ValidationIssue,
@@ -70,6 +72,13 @@ export interface ScheduleWeekInput extends SchedulerInput {
   generatedAt?: IsoTimestamp;
   /** Origin action for this generated schedule (defaults to "initial_plan"). */
   generatedBy?: WeeklySchedule["generatedBy"];
+  /**
+   * Optional existing activity sessions to preserve across Week Rescue or
+   * post-rescue recalculation. Preserved sessions are cloned into the result,
+   * block their time ranges from new placements, and are reconciled against
+   * `ActivityProgress.completedByDate` so completed work is never double-counted.
+   */
+  preservedSessions?: ActivityScheduledSession[];
 }
 
 export type ScheduleWeekResult =
@@ -433,6 +442,261 @@ function findBestPlacementForDemand(params: {
   return candidates[0];
 }
 
+/**
+ * Selects activity sessions from a prior `WeeklySchedule` that must be preserved
+ * across a recovery or post-rescue recalculation:
+ * - Always preserves historical statuses (`completed`, `missed`, `cancelled_by_student`).
+ * - Always preserves sessions strictly before or crossing `(effectiveDate, effectiveMinute)`.
+ * - When `preserveUnaffectedFuture` is true, also preserves future `scheduled`
+ *   sessions that remain valid inside usable windows, do not collide with any
+ *   locked/blocked interval, respect activity due dates, and fit within the
+ *   candidate `activities` target budgets (never mutating caller inputs).
+ */
+export function selectPreservedSessions(params: {
+  previousSchedule: WeeklySchedule;
+  weekStartDate: IsoDate;
+  availability: SchedulerInput["availability"];
+  fixedCommitments: SchedulerInput["fixedCommitments"];
+  activities: readonly Activity[];
+  progress?: readonly ActivityProgress[];
+  priorProgressTotals?: readonly PriorProgressTotals[];
+  cutoff?: SchedulingCutoff;
+  temporaryBlockedIntervals?: TemporaryBlockedInterval[];
+  preserveUnaffectedFuture?: boolean;
+}): ActivityScheduledSession[] {
+  const {
+    previousSchedule,
+    weekStartDate,
+    availability,
+    fixedCommitments,
+    activities,
+    progress,
+    priorProgressTotals,
+    cutoff,
+    temporaryBlockedIntervals,
+    preserveUnaffectedFuture = false,
+  } = params;
+
+  const priorActs = previousSchedule.sessions
+    .filter(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.weekStartDate === weekStartDate
+    )
+    .sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      if (a.timeRange.startMinute !== b.timeRange.startMinute) {
+        return a.timeRange.startMinute - b.timeRange.startMinute;
+      }
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+  if (priorActs.length === 0) return [];
+
+  const isHistoricalOrCrossing = (s: ActivityScheduledSession): boolean => {
+    if (
+      s.status === "completed" ||
+      s.status === "missed" ||
+      s.status === "cancelled_by_student"
+    ) {
+      return true;
+    }
+    if (!cutoff) return false;
+    if (s.date < cutoff.effectiveDate) return true;
+    if (s.date === cutoff.effectiveDate && s.timeRange.startMinute < cutoff.effectiveMinute) {
+      return true;
+    }
+    return false;
+  };
+
+  const kept: ActivityScheduledSession[] = [];
+  const seenIds = new Set<EntityId>();
+  const futureCandidates: ActivityScheduledSession[] = [];
+
+  for (const s of priorActs) {
+    if (seenIds.has(s.id)) continue;
+    if (isHistoricalOrCrossing(s)) {
+      kept.push({ ...s, timeRange: { ...s.timeRange } });
+      seenIds.add(s.id);
+    } else if (preserveUnaffectedFuture && s.status === "scheduled") {
+      futureCandidates.push(s);
+    }
+  }
+
+  if (!preserveUnaffectedFuture || futureCandidates.length === 0) {
+    return kept;
+  }
+
+  // Compute post-cutoff open windows (ignoring cutoff only for availability validation check)
+  const avail = computeWeekAvailability({
+    weekStartDate,
+    availability,
+    fixedCommitments,
+    cutoff,
+    temporaryBlockedIntervals,
+  });
+  if (!avail.ok) return kept;
+
+  const dayMap = new Map(avail.days.map((d) => [d.date, d]));
+  const activityById = new Map(
+    activities.filter((a) => a.status === "active").map((a) => [a.id, a])
+  );
+  const progressByActivityId = new Map<EntityId, ActivityProgress>();
+  for (const p of progress ?? []) {
+    if (p.weekStartDate === weekStartDate) progressByActivityId.set(p.activityId, p);
+  }
+  const priorByActivityId = new Map<EntityId, PriorProgressTotals>();
+  for (const p of priorProgressTotals ?? []) {
+    priorByActivityId.set(p.activityId, p);
+  }
+
+  // Track already-kept active minutes (reconciled with completedByDate) so
+  // future preserved sessions never push an activity over its strategy budget.
+  const keptScheduledByAct = new Map<EntityId, number>();
+  const keptScheduledByActDay = new Map<string, number>();
+  const keptCompletedByActDay = new Map<string, number>();
+  const occupiedByDate = new Map<IsoDate, TimeRange[]>();
+
+  const addOccupied = (date: IsoDate, range: TimeRange) => {
+    const list = occupiedByDate.get(date) ?? [];
+    list.push({ ...range });
+    occupiedByDate.set(date, list);
+  };
+
+  for (const s of kept) {
+    if (s.status === "scheduled") {
+      keptScheduledByAct.set(s.sourceId, (keptScheduledByAct.get(s.sourceId) ?? 0) + s.durationMinutes);
+      const dk = `${s.sourceId}::${s.date}`;
+      keptScheduledByActDay.set(dk, (keptScheduledByActDay.get(dk) ?? 0) + s.durationMinutes);
+      addOccupied(s.date, s.timeRange);
+    } else if (s.status === "completed") {
+      const dk = `${s.sourceId}::${s.date}`;
+      keptCompletedByActDay.set(dk, (keptCompletedByActDay.get(dk) ?? 0) + s.durationMinutes);
+      addOccupied(s.date, s.timeRange);
+    }
+  }
+
+  const weekEndDate = avail.days[6].date;
+  const effectiveDate = cutoff?.effectiveDate ?? weekStartDate;
+  const safeBreak = Math.max(0, availability.defaultBreakMinutes);
+
+  const getCandidateBudgetRemaining = (s: ActivityScheduledSession, act: Activity): number => {
+    const t = act.target;
+    const prog = progressByActivityId.get(act.id);
+
+    if (t.period === "daily") {
+      const activeDaySet = new Set<DayOfWeek>(t.activeDays ?? ALL_DAYS);
+      if (!activeDaySet.has(s.dayOfWeek)) return 0;
+      const doneRaw = getDailyCompletedValue(prog?.completedByDate[s.date], t);
+      const doneMins = toTargetMinutes(doneRaw, t);
+      const targetMins = toTargetMinutes(t.targetValue, t);
+      const dk = `${act.id}::${s.date}`;
+      const extraComp = Math.max(0, (keptCompletedByActDay.get(dk) ?? 0) - doneMins);
+      const alreadySched = keptScheduledByActDay.get(dk) ?? 0;
+      return Math.max(0, targetMins - doneMins - extraComp - alreadySched);
+    }
+
+    let extraCompletedWeek = 0;
+    for (const d of avail.days) {
+      const dk = `${act.id}::${d.date}`;
+      const compSess = keptCompletedByActDay.get(dk) ?? 0;
+      if (compSess <= 0) continue;
+      const doneRaw = getDailyCompletedValue(prog?.completedByDate[d.date], t);
+      const doneMins = toTargetMinutes(doneRaw, t);
+      extraCompletedWeek += Math.max(0, compSess - doneMins);
+    }
+
+    if (t.period === "weekly") {
+      const doneRaw = prog
+        ? t.unit === "minutes"
+          ? prog.completedMinutes
+          : prog.completedUnits
+        : 0;
+      const rem = toTargetMinutes(Math.max(0, t.targetValue - doneRaw), t);
+      return Math.max(0, rem - extraCompletedWeek - (keptScheduledByAct.get(act.id) ?? 0));
+    }
+
+    // period === "total"
+    const prior = priorByActivityId.get(act.id);
+    const priorRaw = prior
+      ? t.unit === "minutes"
+        ? prior.priorCompletedMinutes
+        : prior.priorCompletedUnits
+      : 0;
+    const weekRaw = prog
+      ? t.unit === "minutes"
+        ? prog.completedMinutes
+        : prog.completedUnits
+      : 0;
+    let rem = toTargetMinutes(Math.max(0, t.targetValue - (priorRaw + weekRaw)), t);
+    if (act.dueDate !== undefined && act.dueDate >= effectiveDate && act.dueDate > weekEndDate) {
+      const anchor = effectiveDate > weekStartDate ? effectiveDate : weekStartDate;
+      const weeksRemaining = Math.max(1, Math.ceil(daysBetweenInclusive(anchor, act.dueDate) / 7));
+      rem = Math.ceil(rem / weeksRemaining);
+    }
+    return Math.max(0, rem - extraCompletedWeek - (keptScheduledByAct.get(act.id) ?? 0));
+  };
+
+  for (const s of futureCandidates) {
+    const act = activityById.get(s.sourceId);
+    if (!act) continue;
+    if (s.date < act.startDate) continue;
+    if (act.dueDate !== undefined && s.date > act.dueDate) continue;
+    if (act.dueDate === s.date && act.dueMinute !== undefined && s.timeRange.endMinute > act.dueMinute) {
+      continue;
+    }
+
+    const day = dayMap.get(s.date);
+    if (!day) continue;
+
+    // Must fit completely inside an open post-cutoff slot (not overlapping blockedWindow/commitments/breaks)
+    const fitsFreeSlot = day.freeSlots.some(
+      (slot) =>
+        slot.timeRange.startMinute <= s.timeRange.startMinute &&
+        slot.timeRange.endMinute >= s.timeRange.endMinute
+    );
+    if (!fitsFreeSlot) continue;
+
+    // Must respect non-stacking gap before/after fixed commitments
+    const hitsCommitmentGap = day.lockedSessions.some((locked) => {
+      if (locked.sourceType !== "fixed_commitment") return false;
+      const gapBefore = getRequiredGapBeforeCommitment(locked.bufferBeforeMinutes, safeBreak);
+      const gapAfter = getRequiredGapAfterCommitment(locked.bufferAfterMinutes, safeBreak);
+      const blkStart = Math.max(0, locked.timeRange.startMinute - gapBefore);
+      const blkEnd = Math.min(1440, locked.timeRange.endMinute + gapAfter);
+      return s.timeRange.startMinute < blkEnd && s.timeRange.endMinute > blkStart;
+    });
+    if (hitsCommitmentGap) continue;
+
+    // Must not overlap (with defaultBreakMinutes) any already-kept session
+    const dayOcc = occupiedByDate.get(s.date) ?? [];
+    const hitsOccupied = dayOcc.some((occ) => {
+      const blkStart = Math.max(0, occ.startMinute - safeBreak);
+      const blkEnd = Math.min(1440, occ.endMinute + safeBreak);
+      return s.timeRange.startMinute < blkEnd && s.timeRange.endMinute > blkStart;
+    });
+    if (hitsOccupied) continue;
+
+    // Must fit within this activity's remaining demand budget under candidate strategy
+    const budgetRemaining = getCandidateBudgetRemaining(s, act);
+    if (s.durationMinutes > budgetRemaining) continue;
+
+    kept.push({ ...s, timeRange: { ...s.timeRange } });
+    seenIds.add(s.id);
+    keptScheduledByAct.set(s.sourceId, (keptScheduledByAct.get(s.sourceId) ?? 0) + s.durationMinutes);
+    const dk = `${s.sourceId}::${s.date}`;
+    keptScheduledByActDay.set(dk, (keptScheduledByActDay.get(dk) ?? 0) + s.durationMinutes);
+    addOccupied(s.date, s.timeRange);
+  }
+
+  return kept.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (a.timeRange.startMinute !== b.timeRange.startMinute) {
+      return a.timeRange.startMinute - b.timeRange.startMinute;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Demand Builder
 // ---------------------------------------------------------------------------
@@ -444,6 +708,9 @@ function buildDemandUnits(params: {
   activities: readonly Activity[];
   progressByActivityId: ReadonlyMap<EntityId, ActivityProgress>;
   priorByActivityId: ReadonlyMap<EntityId, PriorProgressTotals>;
+  preservedScheduledByActDay: ReadonlyMap<string, number>;
+  preservedCompletedByActDay: ReadonlyMap<string, number>;
+  preservedScheduledByAct: ReadonlyMap<EntityId, number>;
 }): {
   demands: DemandUnit[];
   summaryMetaByActivityId: Map<
@@ -457,8 +724,17 @@ function buildDemandUnits(params: {
     }
   >;
 } {
-  const { weekStartDate, weekDates, effectiveDate, activities, progressByActivityId, priorByActivityId } =
-    params;
+  const {
+    weekStartDate,
+    weekDates,
+    effectiveDate,
+    activities,
+    progressByActivityId,
+    priorByActivityId,
+    preservedScheduledByActDay,
+    preservedCompletedByActDay,
+    preservedScheduledByAct,
+  } = params;
   const weekEndDate = weekDates[6];
   const demands: DemandUnit[] = [];
   const summaryMetaByActivityId = new Map<
@@ -487,6 +763,17 @@ function buildDemandUnits(params: {
       return true;
     });
 
+    // Reconcile preserved completed sessions against completedByDate so we never
+    // double-count work that is already recorded in ActivityProgress.
+    let extraCompletedMinutesForWeek = 0;
+    for (const d of weekDates) {
+      const compSessMins = preservedCompletedByActDay.get(`${activity.id}::${d}`) ?? 0;
+      if (compSessMins <= 0) continue;
+      const doneRaw = getDailyCompletedValue(progress?.completedByDate[d], target);
+      const doneMins = toTargetMinutes(doneRaw, target);
+      extraCompletedMinutesForWeek += Math.max(0, compSessMins - doneMins);
+    }
+
     if (target.period === "daily") {
       const activeDaySet = new Set<DayOfWeek>(target.activeDays ?? ALL_DAYS);
       const scheduledDaysInWeek = weekDates.filter((d) => {
@@ -502,7 +789,6 @@ function buildDemandUnits(params: {
 
       let totalTargetMinutes = 0;
       let totalMinMinutes = 0;
-      let totalCompletedMinutes = 0;
       let totalRequestedMinutes = 0;
 
       for (const d of scheduledDaysInWeek) {
@@ -510,39 +796,64 @@ function buildDemandUnits(params: {
         if (minPerDayMins !== undefined) totalMinMinutes += minPerDayMins;
 
         const completedRaw = getDailyCompletedValue(progress?.completedByDate[d], target);
-        const completedMins = Math.min(targetPerDayMins, toTargetMinutes(completedRaw, target));
-        totalCompletedMinutes += completedMins;
+        const completedFromProgressMins = toTargetMinutes(completedRaw, target);
+        const dk = `${activity.id}::${d}`;
+        const preservedComp = preservedCompletedByActDay.get(dk) ?? 0;
+        const extraCompForDay = Math.max(0, preservedComp - completedFromProgressMins);
+        const preservedSchedForDay = preservedScheduledByActDay.get(dk) ?? 0;
 
-        // Past days (before effectiveDate) are never silently doubled onto tomorrow
-        if (d < effectiveDate) continue;
+        const completedMins = Math.min(
+          targetPerDayMins,
+          completedFromProgressMins + extraCompForDay
+        );
 
-        const remainingTarget = toTargetMinutes(
+        // Past days (before effectiveDate) are never silently doubled onto tomorrow,
+        // though preserved scheduled sessions stay represented in requested/scheduled totals.
+        if (d < effectiveDate) {
+          totalRequestedMinutes += preservedSchedForDay;
+          continue;
+        }
+
+        const baseRemainingTarget = toTargetMinutes(
           Math.max(0, target.targetValue - completedRaw),
           target
         );
-        if (remainingTarget <= 0) continue;
+        const remainingTargetAfterCompleted = Math.max(0, baseRemainingTarget - extraCompForDay);
+        const remainingToSchedule = Math.max(
+          0,
+          remainingTargetAfterCompleted - preservedSchedForDay
+        );
+        totalRequestedMinutes += remainingTargetAfterCompleted;
 
-        const remainingMin =
+        const baseRemainingMin =
           target.mode === "minimum"
             ? toTargetMinutes(Math.max(0, target.minimumValue - completedRaw), target)
             : 0;
-        const floorRemaining = target.mode === "fixed" ? remainingTarget : remainingMin;
-        const stretchRemaining = Math.max(0, remainingTarget - floorRemaining);
+        const remainingMinAfterCompleted = Math.max(0, baseRemainingMin - extraCompForDay);
+        const remainingMinToSchedule = Math.max(
+          0,
+          remainingMinAfterCompleted - preservedSchedForDay
+        );
 
-        totalRequestedMinutes += remainingTarget;
+        if (remainingToSchedule <= 0) continue;
+
+        const floorRemaining =
+          target.mode === "fixed" ? remainingToSchedule : remainingMinToSchedule;
+        const stretchRemaining = Math.max(0, remainingToSchedule - floorRemaining);
+
         demands.push({
           key: `${activity.id}::${d}`,
           activity,
           onlyDate: d,
           allowedDates: [d],
-          requestedMinutes: remainingTarget,
+          requestedMinutes: remainingTargetAfterCompleted,
           floorRemaining,
           stretchRemaining,
           isOverdue: false,
           targetMinutes: targetPerDayMins,
           minimumMinutes: minPerDayMins,
           completedMinutes: completedMins,
-          placedMinutes: 0,
+          placedMinutes: preservedSchedForDay,
         });
       }
 
@@ -550,7 +861,8 @@ function buildDemandUnits(params: {
         activity,
         targetMinutes: totalTargetMinutes,
         minimumMinutes: target.mode === "minimum" ? totalMinMinutes : undefined,
-        completedMinutes: progress ? progress.completedMinutes : totalCompletedMinutes,
+        completedMinutes:
+          (progress ? progress.completedMinutes : 0) + extraCompletedMinutesForWeek,
         requestedMinutes: totalRequestedMinutes,
       });
       continue;
@@ -565,18 +877,25 @@ function buildDemandUnits(params: {
           ? progress.completedMinutes
           : progress.completedUnits
         : 0;
-      const completedMinutes = progress ? progress.completedMinutes : 0;
+      const completedMinutes =
+        (progress ? progress.completedMinutes : 0) + extraCompletedMinutesForWeek;
 
-      const remainingTarget = toTargetMinutes(
+      const baseRemainingTarget = toTargetMinutes(
         Math.max(0, target.targetValue - completedRaw),
         target
       );
-      const remainingMin =
+      const remainingTarget = Math.max(0, baseRemainingTarget - extraCompletedMinutesForWeek);
+      const baseRemainingMin =
         target.mode === "minimum"
           ? toTargetMinutes(Math.max(0, target.minimumValue - completedRaw), target)
           : 0;
-      const floorRemaining = target.mode === "fixed" ? remainingTarget : remainingMin;
-      const stretchRemaining = Math.max(0, remainingTarget - floorRemaining);
+      const remainingMin = Math.max(0, baseRemainingMin - extraCompletedMinutesForWeek);
+      const preservedSched = preservedScheduledByAct.get(activity.id) ?? 0;
+      const remainingToSchedule = Math.max(0, remainingTarget - preservedSched);
+      const remainingMinToSchedule = Math.max(0, remainingMin - preservedSched);
+      const floorRemaining =
+        target.mode === "fixed" ? remainingToSchedule : remainingMinToSchedule;
+      const stretchRemaining = Math.max(0, remainingToSchedule - floorRemaining);
       const isOverdue = activity.dueDate !== undefined && activity.dueDate < effectiveDate;
 
       summaryMetaByActivityId.set(activity.id, {
@@ -587,7 +906,7 @@ function buildDemandUnits(params: {
         requestedMinutes: remainingTarget,
       });
 
-      if (remainingTarget > 0) {
+      if (remainingToSchedule > 0) {
         demands.push({
           key: `${activity.id}::weekly`,
           activity,
@@ -599,8 +918,8 @@ function buildDemandUnits(params: {
           isOverdue,
           targetMinutes,
           minimumMinutes,
-          completedMinutes: toTargetMinutes(completedRaw, target),
-          placedMinutes: 0,
+          completedMinutes: toTargetMinutes(completedRaw, target) + extraCompletedMinutesForWeek,
+          placedMinutes: preservedSched,
         });
       }
       continue;
@@ -622,14 +941,17 @@ function buildDemandUnits(params: {
     const fullTargetMinutes = toTargetMinutes(target.targetValue, target);
     const fullMinMinutes =
       target.mode === "minimum" ? toTargetMinutes(target.minimumValue, target) : undefined;
-    const remainingTotal = toTargetMinutes(
-      Math.max(0, target.targetValue - totalCompletedRaw),
-      target
+    const remainingTotal = Math.max(
+      0,
+      toTargetMinutes(Math.max(0, target.targetValue - totalCompletedRaw), target) -
+        extraCompletedMinutesForWeek
     );
-    const remainingTotalMin =
-      target.mode === "minimum"
+    const remainingTotalMin = Math.max(
+      0,
+      (target.mode === "minimum"
         ? toTargetMinutes(Math.max(0, target.minimumValue - totalCompletedRaw), target)
-        : 0;
+        : 0) - extraCompletedMinutesForWeek
+    );
 
     const isOverdue = activity.dueDate !== undefined && activity.dueDate < effectiveDate;
     let weeklyTargetShare = remainingTotal;
@@ -642,18 +964,25 @@ function buildDemandUnits(params: {
       weeklyMinShare = Math.ceil(remainingTotalMin / weeksRemaining);
     }
 
-    const floorRemaining = target.mode === "fixed" ? weeklyTargetShare : weeklyMinShare;
-    const stretchRemaining = Math.max(0, weeklyTargetShare - floorRemaining);
+    const preservedSched = preservedScheduledByAct.get(activity.id) ?? 0;
+    const remainingToSchedule = Math.max(0, weeklyTargetShare - preservedSched);
+    const remainingMinToSchedule = Math.max(0, weeklyMinShare - preservedSched);
+    const floorRemaining =
+      target.mode === "fixed" ? remainingToSchedule : remainingMinToSchedule;
+    const stretchRemaining = Math.max(0, remainingToSchedule - floorRemaining);
 
     summaryMetaByActivityId.set(activity.id, {
       activity,
       targetMinutes: fullTargetMinutes,
       minimumMinutes: fullMinMinutes,
-      completedMinutes: (prior?.priorCompletedMinutes ?? 0) + (progress?.completedMinutes ?? 0),
+      completedMinutes:
+        (prior?.priorCompletedMinutes ?? 0) +
+        (progress?.completedMinutes ?? 0) +
+        extraCompletedMinutesForWeek,
       requestedMinutes: weeklyTargetShare,
     });
 
-    if (weeklyTargetShare > 0) {
+    if (remainingToSchedule > 0) {
       demands.push({
         key: `${activity.id}::total`,
         activity,
@@ -665,8 +994,9 @@ function buildDemandUnits(params: {
         isOverdue,
         targetMinutes: fullTargetMinutes,
         minimumMinutes: fullMinMinutes,
-        completedMinutes: toTargetMinutes(totalCompletedRaw, target),
-        placedMinutes: 0,
+        completedMinutes:
+          toTargetMinutes(totalCompletedRaw, target) + extraCompletedMinutesForWeek,
+        placedMinutes: preservedSched,
       });
     }
   }
@@ -795,6 +1125,64 @@ export function scheduleWeek(input: ScheduleWeekInput): ScheduleWeekResult {
     });
   }
 
+  // Seed preserved sessions (historical records + unaffected future blocks)
+  const historicalOnlySessions: ActivityScheduledSession[] = [];
+  const preservedScheduledByAct = new Map<EntityId, number>();
+  const preservedScheduledByActDay = new Map<string, number>();
+  const preservedCompletedByActDay = new Map<string, number>();
+  const placedByActivityId = new Map<EntityId, number>();
+  const seenPreservedIds = new Set<EntityId>();
+  let weeklyActivityUsed = 0;
+
+  for (const raw of input.preservedSessions ?? []) {
+    if (raw.sourceType !== "activity" || raw.weekStartDate !== weekStartDate) continue;
+    if (seenPreservedIds.has(raw.id)) continue;
+    seenPreservedIds.add(raw.id);
+
+    const copy: ActivityScheduledSession = {
+      ...raw,
+      timeRange: { ...raw.timeRange },
+    };
+
+    if (copy.status === "missed" || copy.status === "cancelled_by_student") {
+      historicalOnlySessions.push(copy);
+      continue;
+    }
+
+    const state = dayStatesByDate.get(copy.date);
+    if (!state) {
+      historicalOnlySessions.push(copy);
+      continue;
+    }
+
+    state.placedSessions.push(copy);
+
+    if (copy.status === "completed") {
+      const dk = `${copy.sourceId}::${copy.date}`;
+      preservedCompletedByActDay.set(
+        dk,
+        (preservedCompletedByActDay.get(dk) ?? 0) + copy.durationMinutes
+      );
+    } else {
+      // status === "scheduled"
+      const dk = `${copy.sourceId}::${copy.date}`;
+      preservedScheduledByActDay.set(
+        dk,
+        (preservedScheduledByActDay.get(dk) ?? 0) + copy.durationMinutes
+      );
+      preservedScheduledByAct.set(
+        copy.sourceId,
+        (preservedScheduledByAct.get(copy.sourceId) ?? 0) + copy.durationMinutes
+      );
+      placedByActivityId.set(
+        copy.sourceId,
+        (placedByActivityId.get(copy.sourceId) ?? 0) + copy.durationMinutes
+      );
+      state.usedActivityMinutes += copy.durationMinutes;
+      weeklyActivityUsed += copy.durationMinutes;
+    }
+  }
+
   const { demands, summaryMetaByActivityId } = buildDemandUnits({
     weekStartDate,
     weekDates,
@@ -802,11 +1190,12 @@ export function scheduleWeek(input: ScheduleWeekInput): ScheduleWeekResult {
     activities: input.activities,
     progressByActivityId,
     priorByActivityId,
+    preservedScheduledByActDay,
+    preservedCompletedByActDay,
+    preservedScheduledByAct,
   });
 
-  let weeklyActivityUsed = 0;
   let sessionCounter = 0;
-  const placedByActivityId = new Map<EntityId, number>();
 
   const sortDemands = (list: DemandUnit[], phase: "floor" | "stretch") => {
     const scored = list.map((demand) => {
@@ -1067,10 +1456,11 @@ export function scheduleWeek(input: ScheduleWeekInput): ScheduleWeekResult {
     }
   }
 
-  // Deterministic final sorting
+  // Deterministic final sorting (includes preserved historical records)
   const allSessions: ScheduledSession[] = [
     ...availResult.lockedSessions,
     ...allActivitySessions,
+    ...historicalOnlySessions,
   ].sort(compareScheduledSessions);
 
   activitySummaries.sort((a, b) => (a.activityId < b.activityId ? -1 : a.activityId > b.activityId ? 1 : 0));

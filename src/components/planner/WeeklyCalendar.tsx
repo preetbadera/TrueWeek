@@ -8,6 +8,7 @@ import type {
   ActivityCategory,
   FixedCommitment,
   IsoDate,
+  SchedulingCutoff,
   WeeklySchedule,
 } from "@/lib/scheduler/types";
 
@@ -54,6 +55,7 @@ interface WeeklyCalendarProps {
   schedule: WeeklySchedule | null;
   fixedCommitments: FixedCommitment[];
   restDays: number[];
+  cutoff?: SchedulingCutoff;
   isGenerating: boolean;
   onGenerate: () => void;
   onLoadSample?: () => void;
@@ -64,6 +66,7 @@ export default function WeeklyCalendar({
   schedule,
   fixedCommitments,
   restDays,
+  cutoff,
   isGenerating,
   onGenerate,
   onLoadSample,
@@ -196,6 +199,11 @@ export default function WeeklyCalendar({
             );
             const isRestDay = restDaySet.has(dayIndex);
             const isToday = date === todayIso;
+            const isElapsedDay = Boolean(
+              cutoff &&
+                (date < cutoff.effectiveDate ||
+                  (date === cutoff.effectiveDate && cutoff.effectiveMinute >= 1440))
+            );
 
             return (
               <section
@@ -204,9 +212,11 @@ export default function WeeklyCalendar({
                 className={`flex min-h-[340px] min-w-0 flex-col rounded-2xl border p-2.5 transition-colors ${
                   isToday
                     ? "border-[#14532D] bg-[#ECFDF5]/60 ring-1 ring-[#14532D]/15"
-                    : isRestDay
-                      ? "border-[#BBF7D0] bg-[#F2F8F3]/70"
-                      : "border-[#DCECE1] bg-[#F6FBF7]"
+                    : isElapsedDay
+                      ? "border-[#DCECE1] bg-[#EEF4F0]/80"
+                      : isRestDay
+                        ? "border-[#BBF7D0] bg-[#F2F8F3]/70"
+                        : "border-[#DCECE1] bg-[#F6FBF7]"
                 }`}
               >
                 {/* Day header */}
@@ -226,6 +236,10 @@ export default function WeeklyCalendar({
                   {isToday ? (
                     <span className="rounded-full bg-[#14532D] px-1.5 py-0.5 text-[9px] font-semibold text-white">
                       Today
+                    </span>
+                  ) : isElapsedDay ? (
+                    <span className="rounded-full border border-[#CFE3D6] bg-white px-1.5 py-0.5 text-[9px] font-semibold text-[#567565]">
+                      Past
                     </span>
                   ) : isRestDay ? (
                     <span className="rounded-full border border-[#BBF7D0] bg-white px-1.5 py-0.5 text-[9px] font-semibold text-[#14532D]">
@@ -337,17 +351,28 @@ export default function WeeklyCalendar({
                     })
                   )}
 
-                  {/* Open time summary */}
+                  {/* Open time / elapsed summary */}
                   <div className="mt-auto pt-1.5">
                     <div className="rounded-xl border border-dashed border-[#CFE3D6] bg-white px-2.5 py-2">
-                      <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5">
-                        <span className="whitespace-nowrap text-[10px] font-medium text-[#567565]">
-                          Open
-                        </span>
-                        <span className="whitespace-nowrap font-mono text-[10px] font-semibold text-[#14532D]">
-                          {formatDuration(totalFree)}
-                        </span>
-                      </div>
+                      {isElapsedDay && totalFree === 0 ? (
+                        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5">
+                          <span className="whitespace-nowrap text-[10px] font-medium text-[#567565]">
+                            Status
+                          </span>
+                          <span className="whitespace-nowrap font-mono text-[10px] font-semibold text-[#567565]">
+                            Past
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5">
+                          <span className="whitespace-nowrap text-[10px] font-medium text-[#567565]">
+                            Open
+                          </span>
+                          <span className="whitespace-nowrap font-mono text-[10px] font-semibold text-[#14532D]">
+                            {formatDuration(totalFree)}
+                          </span>
+                        </div>
+                      )}
                       {freeSlots.length > 0 && (
                         <div className="mt-1 space-y-0.5">
                           {freeSlots.slice(0, 2).map((slot, i) => (

@@ -13,7 +13,7 @@
  */
 
 import { computeWeekAvailability } from "../scheduler/availability";
-import { scheduleWeek } from "../scheduler/engine";
+import { scheduleWeek, selectPreservedSessions } from "../scheduler/engine";
 import {
   createHistoryState,
   isValidConstraintsFingerprint,
@@ -203,6 +203,23 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       request.generatedBy ?? (previousSchedule ? "recalculate" : "initial_plan");
     const generatedAt = request.generatedAt ?? new Date().toISOString();
 
+    const preservedSessions =
+      previousSchedule &&
+      previousSchedule.weekStartDate === request.weekStartDate
+        ? selectPreservedSessions({
+            previousSchedule,
+            weekStartDate: request.weekStartDate,
+            availability: request.availability,
+            fixedCommitments: request.fixedCommitments,
+            activities: request.activities,
+            progress: request.progress,
+            priorProgressTotals: request.priorProgressTotals,
+            cutoff: request.cutoff,
+            temporaryBlockedIntervals: mergedTempBlocks,
+            preserveUnaffectedFuture: false,
+          })
+        : undefined;
+
     const planResult = scheduleWeek({
       weekStartDate: request.weekStartDate,
       availability: request.availability,
@@ -212,6 +229,9 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       priorProgressTotals: request.priorProgressTotals,
       cutoff: request.cutoff,
       temporaryBlockedIntervals: mergedTempBlocks,
+      ...(preservedSessions && preservedSessions.length > 0
+        ? { preservedSessions }
+        : {}),
       scheduleId: previousSchedule?.id,
       version: nextVersion,
       generatedAt,

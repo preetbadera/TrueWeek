@@ -6,7 +6,16 @@ import {
   classifySeverity,
   generateRescueOptions,
 } from "../../src/lib/scheduler/rescue";
-import type { RecoveryCost } from "../../src/lib/scheduler/types";
+import { createSampleWeekWorkspace } from "../../src/lib/planner/format";
+import {
+  applyRescueService,
+  generateRescueService,
+  planWeekService,
+  redoScheduleService,
+  undoScheduleService,
+} from "../../src/lib/planner/server-service";
+import type { PlannerInputsPayload } from "../../src/lib/planner/types";
+import type { ActivityScheduledSession, RecoveryCost } from "../../src/lib/scheduler/types";
 import {
   TEST_WEEK_START,
   makeActivity,
@@ -237,8 +246,18 @@ describe("rescue.ts — option generation, feasibility, deadlines, and lifecycle
       false
     );
 
-    // Heavy applied blocks make week infeasible
+    // Heavy applied blocks covering Wed–Sun make the remaining week genuinely infeasible
+    // even while preserving earlier Mon/Tue sessions
     const heavyApplied = [
+      makeRescueEvent({
+        id: "app-wed",
+        status: "applied",
+        blockedWindow: {
+          date: "2026-10-14",
+          timeRange: { startMinute: 480, endMinute: 960 },
+          reason: "Wed block",
+        },
+      }),
       makeRescueEvent({
         id: "app-thu",
         status: "applied",
@@ -264,6 +283,15 @@ describe("rescue.ts — option generation, feasibility, deadlines, and lifecycle
           date: "2026-10-17",
           timeRange: { startMinute: 480, endMinute: 960 },
           reason: "Sat block",
+        },
+      }),
+      makeRescueEvent({
+        id: "app-sun",
+        status: "applied",
+        blockedWindow: {
+          date: "2026-10-18",
+          timeRange: { startMinute: 600, endMinute: 900 },
+          reason: "Sun block",
         },
       }),
     ];
@@ -327,30 +355,35 @@ describe("rescue.ts — option generation, feasibility, deadlines, and lifecycle
         }),
       ],
     };
-    // Baseline uses Mon & Tue morning (0 late evening, 0 rest day)
+    // Baseline places Seminar Paper in Saturday morning (08:00–10:15);
+    // blocking Saturday morning forces spillover into 60m Sat late evening + 60m Sun rest day
     const baseline = scheduleWeek({
       ...spillInput,
       availability: {
         ...spillInput.availability,
         dailyWindows: spillInput.availability.dailyWindows.map((w) => ({
           ...w,
-          usableWindows: w.dayOfWeek < 2 ? [{ startMinute: 480, endMinute: 600 }] : [],
+          usableWindows: w.dayOfWeek === 5 ? [{ startMinute: 480, endMinute: 615 }] : [],
         })),
       },
     });
     assert.equal(baseline.ok, true);
     if (!baseline.ok) return;
 
-    // Cutoff at Saturday 20:00 excludes Mon–Fri and earlier Saturday slots,
-    // forcing 60m Sat late evening + 60m Sun rest day
+    // Cutoff at Saturday 08:00 with Saturday morning blocked forces the affected
+    // sessions into Sat 20:00–21:00 (late evening) and Sun 10:00–11:00 (rest day)
     const spillRes = generateRescueOptions({
       currentSchedule: baseline.schedule,
       schedulerInput: spillInput,
       event: makeRescueEvent({
         id: "rsc-spill",
         effectiveDate: "2026-10-17", // Saturday
-        effectiveMinute: 1200,
-        blockedWindow: undefined,
+        effectiveMinute: 480,
+        blockedWindow: {
+          date: "2026-10-17",
+          timeRange: { startMinute: 480, endMinute: 615 },
+          reason: "Saturday morning conflict",
+        },
       }),
     });
     assert.equal(spillRes.ok, true);
@@ -363,5 +396,621 @@ describe("rescue.ts — option generation, feasibility, deadlines, and lifecycle
     // 2. Deduplication: when only a fixed target exists and fits cleanly,
     //    all strategies produce the identical schedule/adjustment and collapse to 1 option
     assert.equal(spillRes.event.options.length, 1);
+  });
+});
+
+describe("rescue.ts — Step 8.9.2 session preservation & post-cutoff regressions", () => {
+  function sampleInputs(weekStartDate = TEST_WEEK_START): PlannerInputsPayload {
+    const ws = createSampleWeekWorkspace(weekStartDate, "Asia/Kolkata");
+    return {
+      weekStartDate: ws.weekStartDate,
+      availability: ws.availability,
+      fixedCommitments: ws.fixedCommitments,
+      activities: ws.activities,
+      progress: ws.progress,
+      priorProgressTotals: ws.priorProgressTotals,
+      cutoff: ws.cutoff,
+      temporaryBlockedIntervals: ws.temporaryBlockedIntervals,
+      rescueEvents: ws.rescueEvents,
+    };
+  }
+
+  it("1. exact Monday-to-Wednesday judge scenario preserves Mon essay, Tue run, and unaffected future sessions", () => {
+    const inputs = sampleInputs("2026-10-12");
+    const plan = planWeekService({ ...inputs, generatedAt: "2026-10-12T06:00:00Z" });
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+
+    const baseSnapshot = JSON.stringify(plan.schedule);
+    const monEssayBefore = plan.schedule.sessions.find(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.date === "2026-10-12" && s.sourceId === "act-essay"
+    );
+    const tueRunBefore = plan.schedule.sessions.find(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.date === "2026-10-13" && s.sourceId === "act-run"
+    );
+    assert.ok(monEssayBefore, "Baseline should schedule Monday essay");
+    assert.ok(tueRunBefore, "Baseline should schedule Tuesday run");
+
+    const event = makeRescueEvent({
+      id: "rsc-judge-mon-wed",
+      weekStartDate: "2026-10-12",
+      effectiveDate: "2026-10-14",
+      effectiveMinute: 480,
+      sourceScheduleVersion: plan.schedule.version,
+      blockedWindow: {
+        date: "2026-10-14",
+        timeRange: { startMinute: 660, endMinute: 840 }, // 11:00–14:00
+        reason: "Clinic visit",
+      },
+    });
+
+    const gen = generateRescueService({
+      currentSchedule: plan.schedule,
+      inputs,
+      event,
+      generatedAt: "2026-10-14T08:00:00Z",
+    });
+    assert.equal(gen.ok, true);
+    if (!gen.ok) return;
+
+    // Caller schedule never mutated
+    assert.equal(JSON.stringify(plan.schedule), baseSnapshot);
+
+    const shift = gen.event.options.find((o) => o.strategy === "shift_within_week");
+    assert.ok(shift, "Expected shift_within_week option");
+
+    const monEssayAfter = shift.resultingSchedule.sessions.find(
+      (s): s is ActivityScheduledSession => s.id === monEssayBefore.id
+    );
+    const tueRunAfter = shift.resultingSchedule.sessions.find(
+      (s): s is ActivityScheduledSession => s.id === tueRunBefore.id
+    );
+    assert.deepEqual(monEssayAfter, monEssayBefore);
+    assert.deepEqual(tueRunAfter, tueRunBefore);
+
+    // Every non-overlapping baseline activity session stays in place (0 overlap with Wed 11:00–14:00)
+    const beforeActs = plan.schedule.sessions.filter((s) => s.sourceType === "activity");
+    const afterActs = shift.resultingSchedule.sessions.filter((s) => s.sourceType === "activity");
+    assert.equal(afterActs.length, beforeActs.length);
+    assert.equal(shift.diff.addedSessions.length, 0);
+    assert.equal(shift.diff.removedSessionIds.length, 0);
+    assert.equal(shift.diff.movedSessions.length, 0);
+  });
+
+  it("2. preserves completed, missed, and cancelled_by_student sessions with and without completedByDate without double-counting", () => {
+    const input = {
+      weekStartDate: TEST_WEEK_START,
+      availability: makeAvailability({
+        protectedBreaks: [],
+        maxWeeklyActivityMinutes: 1200,
+        usableWindowsForDay: () => [{ startMinute: 480, endMinute: 720 }],
+      }),
+      fixedCommitments: [],
+      activities: [
+        makeActivity({
+          id: "act-mirrored",
+          title: "Mirrored Reading",
+          target: { mode: "fixed", unit: "minutes", period: "weekly", targetValue: 120 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 60,
+            canSplit: true,
+            preferredTimeOfDay: "morning",
+            avoidRestDays: false,
+          },
+        }),
+        makeActivity({
+          id: "act-unmirrored",
+          title: "Unmirrored Essay",
+          target: { mode: "fixed", unit: "minutes", period: "weekly", targetValue: 120 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 60,
+            canSplit: true,
+            preferredTimeOfDay: "morning",
+            avoidRestDays: false,
+          },
+        }),
+      ],
+      progress: [
+        {
+          id: "prog-mirrored",
+          activityId: "act-mirrored",
+          weekStartDate: TEST_WEEK_START,
+          completedByDate: {
+            "2026-10-12": { completedMinutes: 60, completedUnits: 0 },
+          },
+          completedMinutes: 60,
+          completedUnits: 0,
+          missedMinutes: 0,
+          updatedAt: "2026-10-12T10:00:00Z",
+        },
+      ],
+    };
+
+    const base = scheduleWeek(input);
+    assert.equal(base.ok, true);
+    if (!base.ok) return;
+
+    const historicalCompletedMirrored: ActivityScheduledSession = {
+      id: "hist-comp-mirrored",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-12",
+      dayOfWeek: 0,
+      timeRange: { startMinute: 480, endMinute: 540 },
+      durationMinutes: 60,
+      title: "Mirrored Reading",
+      sourceType: "activity",
+      sourceId: "act-mirrored",
+      category: "coursework",
+      isLocked: false,
+      status: "completed",
+    };
+    const historicalCompletedUnmirrored: ActivityScheduledSession = {
+      id: "hist-comp-unmirrored",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-12",
+      dayOfWeek: 0,
+      timeRange: { startMinute: 555, endMinute: 615 },
+      durationMinutes: 60,
+      title: "Unmirrored Essay",
+      sourceType: "activity",
+      sourceId: "act-unmirrored",
+      category: "assignment",
+      isLocked: false,
+      status: "completed",
+    };
+    const historicalMissed: ActivityScheduledSession = {
+      id: "hist-missed",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-13",
+      dayOfWeek: 1,
+      timeRange: { startMinute: 480, endMinute: 540 },
+      durationMinutes: 60,
+      title: "Unmirrored Essay",
+      sourceType: "activity",
+      sourceId: "act-unmirrored",
+      category: "assignment",
+      isLocked: false,
+      status: "missed",
+    };
+    const historicalCancelled: ActivityScheduledSession = {
+      id: "hist-cancelled",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-13",
+      dayOfWeek: 1,
+      timeRange: { startMinute: 555, endMinute: 615 },
+      durationMinutes: 60,
+      title: "Mirrored Reading",
+      sourceType: "activity",
+      sourceId: "act-mirrored",
+      category: "coursework",
+      isLocked: false,
+      status: "cancelled_by_student",
+    };
+
+    const currentSchedule = {
+      ...base.schedule,
+      sessions: [
+        historicalCompletedMirrored,
+        historicalCompletedUnmirrored,
+        historicalMissed,
+        historicalCancelled,
+      ],
+    };
+
+    const rescued = generateRescueOptions({
+      currentSchedule,
+      schedulerInput: input,
+      event: makeRescueEvent({
+        id: "rsc-hist",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 480,
+        blockedWindow: undefined,
+      }),
+    });
+    assert.equal(rescued.ok, true);
+    if (!rescued.ok) return;
+
+    const opt = rescued.event.options[0];
+    assert.ok(opt);
+    const sessions = opt.resultingSchedule.sessions;
+
+    // All 4 historical records preserved verbatim
+    for (const id of [
+      "hist-comp-mirrored",
+      "hist-comp-unmirrored",
+      "hist-missed",
+      "hist-cancelled",
+    ]) {
+      assert.ok(
+        sessions.some((s) => s.id === id),
+        `Expected historical session ${id} to be preserved`
+      );
+    }
+
+    // Both activities had 60m already completed (one mirrored, one unmirrored):
+    // exactly 60m remaining each — never double-counted and never re-scheduled
+    const mirroredSum = opt.resultingSchedule.activitySummaries.find(
+      (s) => s.activityId === "act-mirrored"
+    )!;
+    const unmirroredSum = opt.resultingSchedule.activitySummaries.find(
+      (s) => s.activityId === "act-unmirrored"
+    )!;
+    assert.equal(mirroredSum.completedMinutes, 60);
+    assert.equal(mirroredSum.scheduledMinutes, 60);
+    assert.equal(mirroredSum.shortfallMinutes, 0);
+    assert.equal(unmirroredSum.completedMinutes, 60);
+    assert.equal(unmirroredSum.scheduledMinutes, 60);
+    assert.equal(unmirroredSum.shortfallMinutes, 0);
+    assert.equal(opt.recoveryCost.fixedTargetShortfallMinutes, 0);
+  });
+
+  it("3. preserves unaffected future sessions and moves only the disrupted session", () => {
+    const inputs = sampleInputs("2026-10-12");
+    const plan = planWeekService({ ...inputs, generatedAt: "2026-10-12T06:00:00Z" });
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+
+    const beforeActs = plan.schedule.sessions.filter(
+      (s): s is ActivityScheduledSession => s.sourceType === "activity"
+    );
+    // Pick Wednesday's Debate Society Prep (17:00–18:00) and block directly over it
+    const wedDebate = beforeActs.find(
+      (s) => s.date === "2026-10-14" && s.sourceId === "act-debate"
+    )!;
+    assert.ok(wedDebate);
+
+    const gen = generateRescueService({
+      currentSchedule: plan.schedule,
+      inputs,
+      event: makeRescueEvent({
+        id: "rsc-overlap-one",
+        weekStartDate: "2026-10-12",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 480,
+        sourceScheduleVersion: plan.schedule.version,
+        blockedWindow: {
+          date: wedDebate.date,
+          timeRange: { ...wedDebate.timeRange },
+          reason: "Unexpected meeting overlapping debate prep",
+        },
+      }),
+      generatedAt: "2026-10-14T08:00:00Z",
+    });
+    assert.equal(gen.ok, true);
+    if (!gen.ok) return;
+
+    const shift = gen.event.options.find((o) => o.strategy === "shift_within_week");
+    assert.ok(shift);
+    const afterActs = shift.resultingSchedule.sessions.filter(
+      (s): s is ActivityScheduledSession => s.sourceType === "activity"
+    );
+
+    // Every session other than the single overlapped session stays identical
+    for (const b of beforeActs) {
+      if (b.id === wedDebate.id) continue;
+      assert.deepEqual(
+        afterActs.find((a) => a.id === b.id),
+        b,
+        `Unaffected session ${b.id} (${b.title} on ${b.date}) should remain unchanged`
+      );
+    }
+
+    // Disrupted debate session moved out of the blocked range
+    assert.equal(
+      afterActs.some(
+        (a) =>
+          a.date === wedDebate.date &&
+          a.timeRange.startMinute < wedDebate.timeRange.endMinute &&
+          a.timeRange.endMinute > wedDebate.timeRange.startMinute
+      ),
+      false
+    );
+  });
+
+  it("4. handles midday cutoff and preserves an in-progress session crossing the cutoff", () => {
+    const input = {
+      weekStartDate: TEST_WEEK_START,
+      availability: makeAvailability({
+        protectedBreaks: [],
+        defaultBreakMinutes: 15,
+        maxWeeklyActivityMinutes: 1200,
+        usableWindowsForDay: () => [{ startMinute: 480, endMinute: 960 }],
+      }),
+      fixedCommitments: [],
+      activities: [
+        makeActivity({
+          id: "act-mid",
+          title: "Thesis Draft",
+          target: { mode: "fixed", unit: "minutes", period: "weekly", targetValue: 240 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 120,
+            canSplit: true,
+            preferredTimeOfDay: "afternoon",
+            avoidRestDays: false,
+          },
+        }),
+      ],
+    };
+    const base = scheduleWeek(input);
+    assert.equal(base.ok, true);
+    if (!base.ok) return;
+
+    const inProgress: ActivityScheduledSession = {
+      id: "act-in-progress-wed",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-14",
+      dayOfWeek: 2,
+      timeRange: { startMinute: 780, endMinute: 900 }, // 13:00–15:00 crosses 14:00
+      durationMinutes: 120,
+      title: "Thesis Draft",
+      sourceType: "activity",
+      sourceId: "act-mid",
+      category: "project",
+      isLocked: false,
+      status: "scheduled",
+    };
+
+    const earlierWed: ActivityScheduledSession = {
+      id: "act-earlier-wed",
+      weekStartDate: TEST_WEEK_START,
+      date: "2026-10-14",
+      dayOfWeek: 2,
+      timeRange: { startMinute: 540, endMinute: 600 }, // 09:00–10:00 strictly before 14:00
+      durationMinutes: 60,
+      title: "Thesis Draft",
+      sourceType: "activity",
+      sourceId: "act-mid",
+      category: "project",
+      isLocked: false,
+      status: "scheduled",
+    };
+
+    const currentSchedule = {
+      ...base.schedule,
+      sessions: [earlierWed, inProgress],
+    };
+
+    const res = generateRescueOptions({
+      currentSchedule,
+      schedulerInput: input,
+      event: makeRescueEvent({
+        id: "rsc-midday",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 840, // 14:00
+        blockedWindow: undefined,
+      }),
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+
+    const opt = res.event.options[0];
+    assert.ok(opt);
+    const acts = opt.resultingSchedule.sessions.filter(
+      (s): s is ActivityScheduledSession => s.sourceType === "activity"
+    );
+
+    assert.deepEqual(acts.find((s) => s.id === "act-earlier-wed"), earlierWed);
+    assert.deepEqual(acts.find((s) => s.id === "act-in-progress-wed"), inProgress);
+
+    // Newly scheduled 60m block must not start before 14:00 or overlap 13:00–15:00 (+15m break)
+    const newlyAdded = acts.filter(
+      (s) => s.id !== "act-earlier-wed" && s.id !== "act-in-progress-wed"
+    );
+    assert.equal(newlyAdded.length, 1);
+    assert.equal(newlyAdded[0].durationMinutes, 60);
+    assert.ok(
+      newlyAdded[0].date > "2026-10-14" || newlyAdded[0].timeRange.startMinute >= 915
+    );
+  });
+
+  it("5. computes post-cutoff freeTimeReducedMinutes and costScore without counting elapsed Mon/Tue time", () => {
+    const inputs = sampleInputs("2026-10-12");
+    const plan = planWeekService({ ...inputs, generatedAt: "2026-10-12T06:00:00Z" });
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+
+    const gen = generateRescueService({
+      currentSchedule: plan.schedule,
+      inputs,
+      event: makeRescueEvent({
+        id: "rsc-cost-exact",
+        weekStartDate: "2026-10-12",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 480,
+        sourceScheduleVersion: plan.schedule.version,
+        blockedWindow: {
+          date: "2026-10-14",
+          timeRange: { startMinute: 660, endMinute: 840 }, // 11:00–14:00 (11:00–11:15 already lecture buffer)
+          reason: "Clinic visit",
+        },
+      }),
+      generatedAt: "2026-10-14T08:00:00Z",
+    });
+    assert.equal(gen.ok, true);
+    if (!gen.ok) return;
+
+    const shift = gen.event.options.find((o) => o.strategy === "shift_within_week");
+    assert.ok(shift);
+    // Only 11:15–14:00 (165m) is newly blocked; Mon (465m+120m) & Tue (480m+60m) must NOT be charged
+    assert.equal(shift.recoveryCost.freeTimeReducedMinutes, 165);
+    assert.equal(shift.recoveryCost.costScore, 165);
+    assert.equal(shift.recoveryCost.costScore, calculateCostScore(shift.recoveryCost));
+    assert.equal(shift.recoveryCost.severity, "low");
+  });
+
+  it("6. planWeekService() preserves past sessions when regenerating after Week Rescue", () => {
+    const inputs = sampleInputs("2026-10-12");
+    const plan = planWeekService({ ...inputs, generatedAt: "2026-10-12T06:00:00Z" });
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+
+    const monEssay = plan.schedule.sessions.find(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.date === "2026-10-12" && s.sourceId === "act-essay"
+    )!;
+    const tueRun = plan.schedule.sessions.find(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.date === "2026-10-13" && s.sourceId === "act-run"
+    )!;
+
+    const gen = generateRescueService({
+      currentSchedule: plan.schedule,
+      inputs,
+      event: makeRescueEvent({
+        id: "rsc-regen",
+        weekStartDate: "2026-10-12",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 480,
+        sourceScheduleVersion: plan.schedule.version,
+        blockedWindow: {
+          date: "2026-10-14",
+          timeRange: { startMinute: 660, endMinute: 840 },
+          reason: "Clinic visit",
+        },
+      }),
+      generatedAt: "2026-10-14T08:00:00Z",
+    });
+    assert.equal(gen.ok, true);
+    if (!gen.ok || !gen.recommendedOptionId) return;
+
+    const applied = applyRescueService({
+      currentSchedule: plan.schedule,
+      history: plan.history,
+      inputs,
+      event: gen.event,
+      selectedOptionId: gen.recommendedOptionId,
+      resolvedAt: "2026-10-14T08:01:00Z",
+    });
+    assert.equal(applied.ok, true);
+    if (!applied.ok) return;
+
+    // Regenerate Plan after rescue with appliedCutoff active
+    const regen = planWeekService({
+      ...inputs,
+      cutoff: applied.appliedCutoff,
+      rescueEvents: applied.rescueEvents,
+      previousSchedule: applied.schedule,
+      previousHistory: applied.history,
+      generatedBy: "recalculate",
+      generatedAt: "2026-10-14T09:00:00Z",
+    });
+    assert.equal(regen.ok, true);
+    if (!regen.ok) return;
+
+    assert.equal(regen.schedule.version, applied.schedule.version + 1);
+    assert.deepEqual(
+      regen.schedule.sessions.find((s) => s.id === monEssay.id),
+      monEssay
+    );
+    assert.deepEqual(
+      regen.schedule.sessions.find((s) => s.id === tueRun.id),
+      tueRun
+    );
+    assert.equal(regen.schedule.summary.totalShortfallMinutes, 0);
+  });
+
+  it("7. Undo/Re-apply round-trip preserves historical sessions, monotonic versions, and stale_constraints guards", () => {
+    const inputs = sampleInputs("2026-10-12");
+    const plan = planWeekService({ ...inputs, generatedAt: "2026-10-12T06:00:00Z" });
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+
+    const monEssay = plan.schedule.sessions.find(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" && s.date === "2026-10-12" && s.sourceId === "act-essay"
+    )!;
+
+    const gen = generateRescueService({
+      currentSchedule: plan.schedule,
+      inputs,
+      event: makeRescueEvent({
+        id: "rsc-roundtrip",
+        weekStartDate: "2026-10-12",
+        effectiveDate: "2026-10-14",
+        effectiveMinute: 480,
+        sourceScheduleVersion: 1,
+        blockedWindow: {
+          date: "2026-10-14",
+          timeRange: { startMinute: 660, endMinute: 840 },
+          reason: "Clinic visit",
+        },
+      }),
+      generatedAt: "2026-10-14T08:00:00Z",
+    });
+    assert.equal(gen.ok, true);
+    if (!gen.ok || !gen.recommendedOptionId) return;
+
+    const applied = applyRescueService({
+      currentSchedule: plan.schedule,
+      history: plan.history,
+      inputs,
+      event: gen.event,
+      selectedOptionId: gen.recommendedOptionId,
+      resolvedAt: "2026-10-14T08:01:00Z",
+    });
+    assert.equal(applied.ok, true);
+    if (!applied.ok) return;
+    assert.equal(applied.schedule.version, 2);
+
+    const appliedInputs: PlannerInputsPayload = {
+      ...inputs,
+      cutoff: applied.appliedCutoff,
+      rescueEvents: applied.rescueEvents,
+    };
+
+    const undone = undoScheduleService({
+      history: applied.history,
+      currentSchedule: applied.schedule,
+      inputs: appliedInputs,
+      expectedVersion: 2,
+      previousCutoff: applied.previousCutoff,
+    });
+    assert.equal(undone.ok, true);
+    if (!undone.ok) return;
+    assert.equal(undone.schedule.version, 3);
+    assert.deepEqual(
+      undone.schedule.sessions.find((s) => s.id === monEssay.id),
+      monEssay
+    );
+
+    const revertedInputs: PlannerInputsPayload = {
+      ...inputs,
+      cutoff: undone.nextCutoff ?? undefined,
+      rescueEvents: undone.rescueEvents,
+    };
+
+    // Mutate activity target -> Re-apply must reject stale_constraints
+    const staleInputs = structuredClone(revertedInputs);
+    staleInputs.activities[0].target.targetValue = 420;
+    const staleRedo = redoScheduleService({
+      history: undone.history,
+      currentSchedule: undone.schedule,
+      inputs: staleInputs,
+      expectedVersion: 3,
+      previousCutoff: applied.previousCutoff,
+    });
+    assert.equal(staleRedo.ok, false);
+    if (!staleRedo.ok) assert.equal(staleRedo.reason, "stale_constraints");
+
+    // Clean Re-apply succeeds with monotonic version 4 and keeps Monday essay intact
+    const redone = redoScheduleService({
+      history: undone.history,
+      currentSchedule: undone.schedule,
+      inputs: revertedInputs,
+      expectedVersion: 3,
+      previousCutoff: applied.previousCutoff,
+    });
+    assert.equal(redone.ok, true);
+    if (!redone.ok) return;
+    assert.equal(redone.schedule.version, 4);
+    assert.deepEqual(
+      redone.schedule.sessions.find((s) => s.id === monEssay.id),
+      monEssay
+    );
   });
 });

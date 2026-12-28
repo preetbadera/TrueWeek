@@ -87,6 +87,91 @@ function addIsoDays(isoDate: IsoDate, offset: number): IsoDate {
   ).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
 }
 
+function getLocalNowInTimezone(timezone: string): {
+  date: IsoDate;
+  minute: number;
+  timeInput: string;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date());
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+    const rawHour = Number(get("hour"));
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const min = Number(get("minute"));
+    const date = `${get("year")}-${get("month")}-${get("day")}`;
+    const timeInput = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    return { date, minute: hour * 60 + min, timeInput };
+  } catch {
+    const now = new Date();
+    const date = `${String(now.getFullYear()).padStart(4, "0")}-${String(
+      now.getMonth() + 1
+    ).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const hour = now.getHours();
+    const min = now.getMinutes();
+    const timeInput = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    return { date, minute: hour * 60 + min, timeInput };
+  }
+}
+
+function getDefaultRecoveryCutoff(workspace: PlannerWorkspaceState): {
+  date: IsoDate;
+  timeInput: string;
+  endOfDay: boolean;
+} {
+  const now = getLocalNowInTimezone(workspace.availability.timezone);
+  const weekEnd = addIsoDays(workspace.weekStartDate, 6);
+  const toInput = (min: number) =>
+    min >= 1440
+      ? { timeInput: "23:59", endOfDay: true }
+      : {
+          timeInput: `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(
+            min % 60
+          ).padStart(2, "0")}`,
+          endOfDay: false,
+        };
+
+  // Preserve an existing active cutoff if it is already later than local now
+  if (workspace.cutoff) {
+    const existingIsLater =
+      workspace.cutoff.effectiveDate > now.date ||
+      (workspace.cutoff.effectiveDate === now.date &&
+        workspace.cutoff.effectiveMinute >= now.minute);
+    const nowOutsideWeek =
+      now.date < workspace.weekStartDate || now.date > weekEnd;
+    if (existingIsLater || nowOutsideWeek) {
+      return {
+        date: workspace.cutoff.effectiveDate,
+        ...toInput(workspace.cutoff.effectiveMinute),
+      };
+    }
+  }
+
+  // Current week: default to current local date & time in workspace timezone
+  if (now.date >= workspace.weekStartDate && now.date <= weekEnd) {
+    return { date: now.date, timeInput: now.timeInput, endOfDay: false };
+  }
+
+  // Future week: start recovery at the beginning of that week
+  if (now.date < workspace.weekStartDate) {
+    return { date: workspace.weekStartDate, timeInput: "00:00", endOfDay: false };
+  }
+
+  // Historical past week viewed later: anchor safely to mid-week start-of-day
+  return {
+    date: addIsoDays(workspace.weekStartDate, 2),
+    timeInput: "00:00",
+    endOfDay: false,
+  };
+}
+
 function createId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -157,18 +242,26 @@ export default function WeekRescuePanel({
   onApplied,
   onGoToPlan,
 }: WeekRescuePanelProps) {
+  const [initialCutoff] = useState(() => getDefaultRecoveryCutoff(workspace));
   const midWeekDate = addIsoDays(workspace.weekStartDate, 2);
 
   const [triggerType, setTriggerType] = useState<RescueTriggerType>(
     "unplanned_commitment"
   );
   const [triggerSummary, setTriggerSummary] = useState("");
-  const [effectiveDate, setEffectiveDate] = useState<string>(midWeekDate);
-  const [effectiveTime, setEffectiveTime] = useState("08:00");
-  const [effectiveEndOfDay, setEffectiveEndOfDay] = useState(false);
+  const [effectiveDate, setEffectiveDate] = useState<string>(initialCutoff.date);
+  const [effectiveTime, setEffectiveTime] = useState(initialCutoff.timeInput);
+  const [effectiveEndOfDay, setEffectiveEndOfDay] = useState(
+    initialCutoff.endOfDay
+  );
 
   const [hasBlockedWindow, setHasBlockedWindow] = useState(true);
-  const [blockedDate, setBlockedDate] = useState<string>(midWeekDate);
+  const [blockedDate, setBlockedDate] = useState<string>(
+    initialCutoff.date >= workspace.weekStartDate &&
+      initialCutoff.date <= addIsoDays(workspace.weekStartDate, 6)
+      ? initialCutoff.date
+      : midWeekDate
+  );
   const [blockedStart, setBlockedStart] = useState("11:00");
   const [blockedEnd, setBlockedEnd] = useState("14:00");
   const [blockedEndOfDay, setBlockedEndOfDay] = useState(false);
@@ -535,10 +628,7 @@ export default function WeekRescuePanel({
                         id="rescue-blk-date"
                         type="date"
                         value={blockedDate}
-                        onChange={(e) => {
-                          setBlockedDate(e.target.value);
-                          setEffectiveDate(e.target.value);
-                        }}
+                        onChange={(e) => setBlockedDate(e.target.value)}
                         className="mt-1 h-9 w-full rounded-lg border border-[#CFE3D6] bg-white px-2.5 text-xs text-[#082D1C]"
                       />
                     </div>
@@ -586,6 +676,36 @@ export default function WeekRescuePanel({
                 )}
               </div>
 
+              {/* Visible recovery cutoff summary (never silently hidden or reset) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DCECE1] bg-[#ECFDF5]/60 px-3.5 py-2.5 text-xs text-[#14532D]">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <ClockIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Recovery starts{" "}
+                    <strong className="font-semibold text-[#082D1C]">
+                      {effectiveDate}
+                    </strong>{" "}
+                    at{" "}
+                    <strong className="font-semibold text-[#082D1C]">
+                      {effectiveEndOfDay
+                        ? "12:00 AM (end of day)"
+                        : minutesToTimeLabel(
+                            timeInputToMinutes(effectiveTime) ?? 0
+                          )}
+                    </strong>{" "}
+                    ({workspace.availability.timezone}) — earlier sessions stay
+                    locked.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowMoreOptions((prev) => !prev)}
+                  className="font-semibold underline underline-offset-2 hover:text-[#082D1C] cursor-pointer"
+                >
+                  {showMoreOptions ? "Hide options" : "Adjust time"}
+                </button>
+              </div>
+
               {/* Collapsible extra controls */}
               <button
                 type="button"
@@ -596,7 +716,7 @@ export default function WeekRescuePanel({
                 <span className="text-[11px] font-medium text-[#567565]">
                   {showMoreOptions
                     ? "Hide"
-                    : `Start recovery from ${effectiveDate} · Affected goals`}
+                    : "Recovery cutoff · Blocked label · Affected goals"}
                 </span>
               </button>
 

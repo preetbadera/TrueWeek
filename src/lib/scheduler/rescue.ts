@@ -33,6 +33,7 @@ import type {
   ActivityScheduledSession,
   ActivityTarget,
   EntityId,
+  FreeSlot,
   GoalAdjustment,
   IsoDate,
   IsoTimestamp,
@@ -50,7 +51,12 @@ import type {
   WeekRescueEvent,
 } from "./types";
 import { RECOVERY_COST_WEIGHTS } from "./types";
-import { getDailyCompletedValue, scheduleWeek, toTargetMinutes } from "./engine";
+import {
+  getDailyCompletedValue,
+  scheduleWeek,
+  selectPreservedSessions,
+  toTargetMinutes,
+} from "./engine";
 import {
   addDaysToIsoDate,
   getDayOfWeek,
@@ -447,6 +453,58 @@ function measureRemainingActivityMinutes(
   return total;
 }
 
+function measureRemainingFreeMinutesFromCutoff(
+  freeSlots: readonly FreeSlot[],
+  effectiveDate: IsoDate,
+  effectiveMinute: number
+): number {
+  let total = 0;
+  for (const slot of freeSlots) {
+    if (slot.date > effectiveDate) {
+      total += slot.durationMinutes;
+    } else if (slot.date === effectiveDate && slot.timeRange.endMinute > effectiveMinute) {
+      const start = Math.max(slot.timeRange.startMinute, effectiveMinute);
+      total += slot.timeRange.endMinute - start;
+    }
+  }
+  return total;
+}
+
+function measureDailyScheduledFromEffectiveDate(
+  sessions: readonly ActivityScheduledSession[],
+  activityId: EntityId,
+  effectiveDate: IsoDate
+): number {
+  let total = 0;
+  for (const s of sessions) {
+    if (s.sourceId === activityId && s.status === "scheduled" && s.date >= effectiveDate) {
+      total += s.durationMinutes;
+    }
+  }
+  return total;
+}
+
+function measureExtraCompletedFromEffectiveDate(
+  sessions: readonly ActivityScheduledSession[],
+  activity: Activity,
+  progress: ActivityProgress | undefined,
+  effectiveDate: IsoDate
+): number {
+  const byDate = new Map<IsoDate, number>();
+  for (const s of sessions) {
+    if (s.sourceId === activity.id && s.status === "completed" && s.date >= effectiveDate) {
+      byDate.set(s.date, (byDate.get(s.date) ?? 0) + s.durationMinutes);
+    }
+  }
+  let extra = 0;
+  for (const [date, compSessMins] of byDate.entries()) {
+    const doneRaw = getDailyCompletedValue(progress?.completedByDate[date], activity.target);
+    const doneMins = toTargetMinutes(doneRaw, activity.target);
+    extra += Math.max(0, compSessMins - doneMins);
+  }
+  return extra;
+}
+
 function computeScheduleDiff(
   before: WeeklySchedule,
   after: WeeklySchedule
@@ -815,6 +873,11 @@ export function generateRescueOptions(
     event.effectiveDate,
     event.effectiveMinute
   );
+  const currentPostCutoffFreeMinutes = measureRemainingFreeMinutesFromCutoff(
+    currentSchedule.freeSlots,
+    event.effectiveDate,
+    event.effectiveMinute
+  );
 
   // Build strategy candidates (each uses pure copies and calls scheduleWeek())
   const strategySpecs: {
@@ -870,23 +933,39 @@ export function generateRescueOptions(
   const collectedWarnings = [...validation.warnings];
 
   for (const spec of strategySpecs) {
+    const candidateCutoff = {
+      effectiveDate: event.effectiveDate,
+      effectiveMinute: event.effectiveMinute,
+    };
+    const candidateProgress = schedulerInput.progress?.filter((p) =>
+      spec.activities.some((a) => a.id === p.activityId)
+    );
+    const candidatePrior = schedulerInput.priorProgressTotals?.filter((p) =>
+      spec.activities.some((a) => a.id === p.activityId)
+    );
+    const preservedSessions = selectPreservedSessions({
+      previousSchedule: currentSchedule,
+      weekStartDate,
+      availability: schedulerInput.availability,
+      fixedCommitments: schedulerInput.fixedCommitments,
+      activities: spec.activities,
+      progress: candidateProgress,
+      priorProgressTotals: candidatePrior,
+      cutoff: candidateCutoff,
+      temporaryBlockedIntervals: activeBlocked,
+      preserveUnaffectedFuture: true,
+    });
+
     const res = scheduleWeek({
       weekStartDate,
       availability: schedulerInput.availability,
       fixedCommitments: schedulerInput.fixedCommitments,
       activities: spec.activities,
-      // Keep progress only for activities still active/present in this candidate
-      progress: schedulerInput.progress?.filter((p) =>
-        spec.activities.some((a) => a.id === p.activityId && a.status === "active")
-      ),
-      priorProgressTotals: schedulerInput.priorProgressTotals?.filter((p) =>
-        spec.activities.some((a) => a.id === p.activityId && a.status === "active")
-      ),
-      cutoff: {
-        effectiveDate: event.effectiveDate,
-        effectiveMinute: event.effectiveMinute,
-      },
+      progress: candidateProgress,
+      priorProgressTotals: candidatePrior,
+      cutoff: candidateCutoff,
       temporaryBlockedIntervals: activeBlocked,
+      preservedSessions,
       scheduleId: currentSchedule.id,
       version: currentSchedule.version + 1,
       generatedAt,
@@ -942,6 +1021,36 @@ export function generateRescueOptions(
       const beforeMins = currentSumById.get(origActivity.id)?.scheduledMinutes ?? 0;
       const candSum = candidateSumById.get(origActivity.id);
       const afterMins = candSum?.scheduledMinutes ?? 0;
+      const progressForAct = progressByActivityId.get(origActivity.id);
+      const priorForAct = priorByActivityId.get(origActivity.id);
+      const baseCompletedFromProgress =
+        (origActivity.target.period === "total" ? priorForAct?.minutes ?? 0 : 0) +
+        (progressForAct?.completedMinutes ?? 0);
+      const extraCompletedMins =
+        origActivity.target.period === "daily"
+          ? measureExtraCompletedFromEffectiveDate(
+              candidateActivitySessions,
+              origActivity,
+              progressForAct,
+              event.effectiveDate
+            )
+          : Math.max(0, (candSum?.completedMinutes ?? 0) - baseCompletedFromProgress);
+      const effectiveTargetDemand = Math.max(
+        0,
+        demand.remainingTargetMinutes - extraCompletedMins
+      );
+      const effectiveMinDemand = Math.max(
+        0,
+        demand.remainingMinimumMinutes - extraCompletedMins
+      );
+      const afterForDemand =
+        origActivity.target.period === "daily"
+          ? measureDailyScheduledFromEffectiveDate(
+              candidateActivitySessions,
+              origActivity.id,
+              event.effectiveDate
+            )
+          : afterMins;
       const candShortfall = candidateShortfallById.get(origActivity.id)?.shortfallMinutes ?? 0;
       const deltaMinutes = afterMins - beforeMins;
 
@@ -949,17 +1058,17 @@ export function generateRescueOptions(
       const wasPaused = candidateActivity?.status === "paused";
 
       // Honest shortfalls & trims measured against the ORIGINAL activity targets
-      const totalGapFromOriginal = Math.max(0, demand.remainingTargetMinutes - afterMins);
+      const totalGapFromOriginal = Math.max(0, effectiveTargetDemand - afterForDemand);
 
       if (origActivity.target.mode === "fixed") {
         fixedTargetShortfallMinutes += Math.max(candShortfall, totalGapFromOriginal);
       } else if (origActivity.target.mode === "minimum") {
-        const belowMin = Math.max(0, demand.remainingMinimumMinutes - afterMins);
+        const belowMin = Math.max(0, effectiveMinDemand - afterForDemand);
         minimumTargetShortfallMinutes += belowMin;
         const aboveMinTrim = Math.max(
           0,
           Math.min(
-            demand.remainingTargetMinutes - demand.remainingMinimumMinutes,
+            effectiveTargetDemand - effectiveMinDemand,
             totalGapFromOriginal - belowMin
           )
         );
@@ -976,15 +1085,18 @@ export function generateRescueOptions(
           ? Math.max(
               0,
               origActivity.target.mode === "minimum"
-                ? Math.max(0, totalGapFromOriginal - Math.max(0, demand.remainingMinimumMinutes - afterMins))
+                ? Math.max(
+                    0,
+                    totalGapFromOriginal - Math.max(0, effectiveMinDemand - afterForDemand)
+                  )
                 : totalGapFromOriginal
             )
           : 0;
 
       const hitMinimum =
         origActivity.target.mode === "minimum"
-          ? afterMins >= demand.remainingMinimumMinutes
-          : afterMins >= demand.remainingTargetMinutes;
+          ? afterForDemand >= effectiveMinDemand
+          : afterForDemand >= effectiveTargetDemand;
 
       if (deltaMinutes !== 0 || totalGapFromOriginal > 0) {
         const beforeUnits =
@@ -1000,7 +1112,7 @@ export function generateRescueOptions(
         if (origActivity.target.mode === "fixed" && totalGapFromOriginal > 0) {
           explanation = `Fixed target is short by ${totalGapFromOriginal}m — not enough usable time remains.`;
         } else if (origActivity.target.mode === "minimum" && !hitMinimum) {
-          const shortMin = Math.max(0, demand.remainingMinimumMinutes - afterMins);
+          const shortMin = Math.max(0, effectiveMinDemand - afterForDemand);
           explanation = `Minimum floor is short by ${shortMin}m — remaining capacity could not cover it.`;
         } else if (wasPaused && origActivity.target.mode === "flexible") {
           explanation = `Paused for this week (${totalGapFromOriginal}m ${deferredToNextWeekMinutes > 0 ? "deferred to next week" : "trimmed"}).`;
@@ -1041,11 +1153,17 @@ export function generateRescueOptions(
       fixedTargetShortfallMinutes + minimumTargetShortfallMinutes
     );
 
+    const candidatePostCutoffFreeMinutes = measureRemainingFreeMinutesFromCutoff(
+      candidateSchedule.freeSlots,
+      event.effectiveDate,
+      event.effectiveMinute
+    );
+
     const partialCost = {
       minutesAddedToRemainingWeek: Math.max(0, candidateRemainingMinutes - currentRemainingMinutes),
       freeTimeReducedMinutes: Math.max(
         0,
-        currentSchedule.summary.remainingFreeMinutes - candidateSchedule.summary.remainingFreeMinutes
+        currentPostCutoffFreeMinutes - candidatePostCutoffFreeMinutes
       ),
       restDayMinutesAdded: Math.max(0, candidateRestMinutes - currentRestMinutes),
       lateEveningMinutesAdded: Math.max(0, candidateLateMinutes - currentLateMinutes),
@@ -1168,6 +1286,7 @@ export function generateRescueOptions(
     const candSumById = new Map(
       option.resultingSchedule.activitySummaries.map((s) => [s.activityId, s])
     );
+    const candActs = getActivitySessions(option.resultingSchedule);
     for (const act of schedulerInput.activities) {
       if (act.status !== "active" || !act.isDeadlineBased || !act.dueDate) continue;
       if (act.dueDate > weekEndDate) continue;
@@ -1179,8 +1298,25 @@ export function generateRescueOptions(
         progressByActivityId,
         priorMinutesByActivityId: priorByActivityId,
       });
-      const scheduledMins = candSumById.get(act.id)?.scheduledMinutes ?? 0;
-      const gap = Math.max(0, demand.remainingTargetMinutes - scheduledMins);
+      const scheduledMins =
+        act.target.period === "daily"
+          ? measureDailyScheduledFromEffectiveDate(candActs, act.id, event.effectiveDate)
+          : candSumById.get(act.id)?.scheduledMinutes ?? 0;
+      const progressForAct = progressByActivityId.get(act.id);
+      const priorForAct = priorByActivityId.get(act.id);
+      const baseCompletedFromProgress =
+        (act.target.period === "total" ? priorForAct?.minutes ?? 0 : 0) +
+        (progressForAct?.completedMinutes ?? 0);
+      const extraCompletedMins =
+        act.target.period === "daily"
+          ? measureExtraCompletedFromEffectiveDate(
+              candActs,
+              act,
+              progressForAct,
+              event.effectiveDate
+            )
+          : Math.max(0, (candSumById.get(act.id)?.completedMinutes ?? 0) - baseCompletedFromProgress);
+      const gap = Math.max(0, demand.remainingTargetMinutes - extraCompletedMins - scheduledMins);
       if (gap > 0) {
         deadlinesAtRisk.push({
           optionId: option.id,

@@ -509,6 +509,18 @@ export interface FreeSlot {
   isRestDay: boolean;
 }
 
+// Note on historical & preserved sessions across Week Rescue / post-rescue recalculation:
+// - `sessions` retains historical records (`completed`, `missed`, `cancelled_by_student`),
+//   sessions strictly before or crossing `(effectiveDate, effectiveMinute)`, and unaffected
+//   future sessions preserved under the chosen strategy.
+// - In `ActivityWeeklySummary`, `scheduledMinutes` reflects preserved `scheduled` sessions
+//   plus newly placed sessions, and `completedMinutes` reflects `ActivityProgress` plus
+//   any unmirrored `completed` session duration not already present in `completedByDate`
+//   (preventing double-counting).
+// - `remainingRequestedMinutes` is remaining target demand after reconciling recorded
+//   progress and unmirrored completed sessions (including preserved scheduled sessions on
+//   past `period: "daily"` days), so `scheduledMinutes + shortfallMinutes === remainingRequestedMinutes`.
+
 export type ShortfallReason =
   | "insufficient_free_time"  // Not enough open minutes in the week.
   | "deadline_too_close"      // Not enough time before dueDate/dueMinute.
@@ -681,7 +693,13 @@ export interface GoalAdjustment {
 export interface RecoveryCost {
   /** Extra activity minutes added to the remaining week (informational). */
   minutesAddedToRemainingWeek: number;
-  /** Open free-time minutes consumed compared to the pre-rescue schedule (>= 0). */
+  /**
+   * Open free-time minutes consumed compared to the pre-rescue schedule (>= 0).
+   * Both pre-rescue and post-rescue open free time are measured over the exact
+   * same post-cutoff horizon (`date > effectiveDate`, or `date === effectiveDate`
+   * clamped to `>= effectiveMinute`) so elapsed pre-cutoff time is never counted
+   * as lost free time.
+   */
   freeTimeReducedMinutes: number;
   /** Additional activity minutes placed on preferred rest days (>= 0). */
   restDayMinutesAdded: number;
@@ -1228,8 +1246,8 @@ export interface ValidationResult {
 1. Every confirmed `FixedCommitment` and `ProtectedBreak` in the week appears identically in `sessions` with `isLocked: true`.
 2. Zero overlaps between any two `activity` sessions, or between any `activity` session and any locked block or commitment buffer.
 3. Minimum `defaultBreakMinutes` gap between consecutive `activity` sessions.
-4. No newly scheduled or moved `activity` session starts before `(effectiveDate, effectiveMinute)`.
-5. For every active `Activity`, `scheduledMinutes + shortfallMinutes === remainingRequestedMinutes`.
+4. No newly scheduled or moved `activity` session starts before `(effectiveDate, effectiveMinute)`. Existing past, in-progress (crossing the cutoff), `completed`, `missed`, and `cancelled_by_student` sessions remain preserved in `sessions`, and unaffected future sessions are preserved whenever compatible with the active constraints and chosen recovery strategy.
+5. For every active `Activity`, `scheduledMinutes + shortfallMinutes === remainingRequestedMinutes` (where `scheduledMinutes` includes preserved `scheduled` sessions plus newly placed sessions, and `remainingRequestedMinutes` is reconciled against `ActivityProgress.completedByDate` and any unmirrored `completed` sessions without double-counting).
 6. Every `RecoveryOption` satisfies `recoveryCost.fixedCommitmentsTouched === 0`.
 7. `sessions` sorted by `(date, timeRange.startMinute, id)`; `options` sorted by `(costScore, strategy, id)`.
 8. `calculateCostScore` and `classifySeverity` match the stored `costScore` and `severity`.
