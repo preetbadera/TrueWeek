@@ -104,7 +104,7 @@ To stop the local stack while keeping local data:
 aws amplifygen3 local stop
 ```
 
-*(Note: Running `npm run dev` alone starts only the frontend; guest mode still works if backend auth/DB routes are not invoked, but authentication and PostgreSQL persistence require `aws amplifygen3 local run`.)*
+*(Note: Running `npm run dev` alone starts only the frontend; cookie-less guest mode still works using browser `localStorage` and stateless server actions even when the backend is unconfigured or unavailable, while authentication and PostgreSQL persistence require `aws amplifygen3 local run`.)*
 
 ---
 

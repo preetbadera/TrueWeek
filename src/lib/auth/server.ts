@@ -23,11 +23,33 @@ import {
   type ServerAuthState,
 } from "./validation";
 
+const SESSION_COOKIE_SUFFIX = "amplifygen3.session_token";
 const SESSION_COOKIE_NAMES = [
   "__Host-amplifygen3.session_token",
   "__Secure-amplifygen3.session_token",
   "amplifygen3.session_token",
 ] as const;
+
+/**
+ * Checks whether a Next.js cookie store contains a non-empty Amplify Gen 3
+ * session cookie, matching `extractSessionCookieFromResponse()`.
+ *
+ * NOTE: TrueWeek authenticates exclusively via HTTP-only session cookies.
+ * Revisit this guard if bearer-token or another authentication mechanism
+ * is ever introduced.
+ */
+export function hasAmplifySessionCookie(
+  cookieStore: Pick<Awaited<ReturnType<typeof cookies>>, "getAll">
+): boolean {
+  return cookieStore
+    .getAll()
+    .some(
+      (cookie) =>
+        cookie.name.endsWith(SESSION_COOKIE_SUFFIX) &&
+        typeof cookie.value === "string" &&
+        cookie.value.trim().length > 0
+    );
+}
 
 interface BackendAuthConfig {
   backendUrl: string;
@@ -94,7 +116,7 @@ function extractSessionCookieFromResponse(
 
     const name = pair.slice(0, eqIdx).trim();
     const rawValue = pair.slice(eqIdx + 1);
-    if (!name.endsWith("amplifygen3.session_token") || !rawValue) {
+    if (!name.endsWith(SESSION_COOKIE_SUFFIX) || !rawValue) {
       continue;
     }
 
@@ -164,6 +186,24 @@ function toSafeAuthUser(user: {
  * user IDs or unvalidated cookies.
  */
 export async function getCurrentUser(): Promise<ServerAuthState> {
+  let cookieStore: Awaited<ReturnType<typeof cookies>>;
+  try {
+    cookieStore = await cookies();
+    // Cookie-less requests cannot carry an Amplify HTTP-only session, so
+    // classify them as anonymous guests before checking backend config or
+    // contacting the auth service. Revisit if bearer-token or header auth
+    // is ever introduced.
+    if (!hasAmplifySessionCookie(cookieStore)) {
+      return { status: "unauthenticated", user: null };
+    }
+  } catch {
+    return {
+      status: "unavailable",
+      user: null,
+      message: "Unable to verify your session right now.",
+    };
+  }
+
   const config = getBackendAuthConfig();
   if (!config) {
     return {
@@ -175,7 +215,6 @@ export async function getCurrentUser(): Promise<ServerAuthState> {
   }
 
   try {
-    const cookieStore = await cookies();
     const auth = createServerAuth({
       baseUrl: config.authBaseUrl,
       publishableKey: config.publishableKey,
