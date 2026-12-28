@@ -1,0 +1,617 @@
+/**
+ * TrueWeek Planner — Server-Only Scheduling Orchestrator
+ *
+ * Bridges stateless Next.js Server Actions to the approved deterministic
+ * scheduler modules (`validate.ts`, `availability.ts`, `engine.ts`, `rescue.ts`,
+ * and Node.js-only `history.ts`).
+ *
+ * SECURITY / BOUNDARY:
+ * - Imports `history.ts` (which uses `node:crypto`). MUST ONLY be imported by
+ *   server-side modules such as `src/app/planner/actions.ts`.
+ * - Never stores user data in server memory or accesses browser `localStorage`.
+ * - Never passes an empty/placeholder `constraintsFingerprint` into history.
+ */
+
+import { computeWeekAvailability } from "../scheduler/availability";
+import { scheduleWeek } from "../scheduler/engine";
+import {
+  createHistoryState,
+  isValidConstraintsFingerprint,
+  recordScheduleChange,
+  redoScheduleChange,
+  resetHistoryOnConstraintsChange,
+  safeComputeConstraintsFingerprint,
+  stampScheduleWithFingerprint,
+  undoScheduleChange,
+  type FingerprintInput,
+} from "../scheduler/history";
+import { generateRescueOptions } from "../scheduler/rescue";
+import type {
+  ScheduleHistoryState,
+  SchedulingCutoff,
+  TemporaryBlockedInterval,
+  WeekRescueEvent,
+} from "../scheduler/types";
+import { validateSchedulerInput } from "../scheduler/validate";
+import type {
+  ApplyRescueRequest,
+  ApplyRescueResponse,
+  GenerateRescueRequest,
+  GenerateRescueResponse,
+  PlannerInputsPayload,
+  PlanWeekRequest,
+  PlanWeekResponse,
+  RestoreScheduleRequest,
+  RestoreScheduleResponse,
+} from "./types";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function toFingerprintInput(
+  payload: PlannerInputsPayload,
+  override?: {
+    cutoff?: SchedulingCutoff;
+    rescueEvents?: WeekRescueEvent[];
+  }
+): FingerprintInput {
+  return {
+    weekStartDate: payload.weekStartDate,
+    availability: payload.availability,
+    fixedCommitments: payload.fixedCommitments,
+    activities: payload.activities,
+    progress: payload.progress,
+    priorProgressTotals: payload.priorProgressTotals,
+    cutoff: override && "cutoff" in override ? override.cutoff : payload.cutoff,
+    temporaryBlockedIntervals: payload.temporaryBlockedIntervals,
+    rescueEvents:
+      override && "rescueEvents" in override
+        ? override.rescueEvents
+        : payload.rescueEvents,
+  };
+}
+
+/**
+ * Merges active `status === "applied"` Week Rescue `blockedWindow` intervals
+ * into `temporaryBlockedIntervals` for `scheduleWeek()` so normal recalculation
+ * honors already-applied rescue blocks identically to `computeWeekAvailability()`
+ * and `history.ts`.
+ */
+function mergeAppliedRescueBlocks(
+  payload: PlannerInputsPayload
+): TemporaryBlockedInterval[] {
+  const merged: TemporaryBlockedInterval[] = [
+    ...(payload.temporaryBlockedIntervals ?? []).map((item) => ({
+      ...item,
+      timeRange: { ...item.timeRange },
+    })),
+  ];
+
+  for (const evt of payload.rescueEvents ?? []) {
+    if (evt.status === "applied" && evt.blockedWindow) {
+      merged.push({
+        date: evt.blockedWindow.date,
+        timeRange: { ...evt.blockedWindow.timeRange },
+        active: true,
+        reason: evt.blockedWindow.reason,
+      });
+    }
+  }
+
+  return merged;
+}
+
+function upsertRescueEvent(
+  existing: WeekRescueEvent[] | undefined,
+  updated: WeekRescueEvent
+): WeekRescueEvent[] {
+  const list = (existing ?? []).map((evt) => structuredClone(evt));
+  const idx = list.findIndex((evt) => evt.id === updated.id);
+  if (idx >= 0) {
+    list[idx] = structuredClone(updated);
+  } else {
+    list.push(structuredClone(updated));
+  }
+  return list;
+}
+
+function formatFirstValidationError(
+  errors: { field: string; message: string }[],
+  fallback: string
+): string {
+  const first = errors[0];
+  return first ? `${first.field}: ${first.message}` : fallback;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Initial Schedule Generation & Full Recalculation
+// ---------------------------------------------------------------------------
+
+export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
+  try {
+    if (!isRecord(request)) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: "Planning request must be an object.",
+      };
+    }
+
+    const inputValidation = validateSchedulerInput({
+      weekStartDate: request.weekStartDate,
+      availability: request.availability,
+      fixedCommitments: request.fixedCommitments,
+      activities: request.activities,
+      progress: request.progress,
+      priorProgressTotals: request.priorProgressTotals,
+      cutoff: request.cutoff,
+      temporaryBlockedIntervals: request.temporaryBlockedIntervals,
+    });
+    if (!inputValidation.valid) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          inputValidation.errors,
+          "Please fix the highlighted schedule inputs."
+        ),
+        validation: inputValidation,
+      };
+    }
+
+    // Validate full fingerprint inputs (including rescueEvents) before scheduling
+    const fpResult = safeComputeConstraintsFingerprint(toFingerprintInput(request));
+    if (!fpResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          fpResult.validation.errors,
+          "Scheduling inputs or rescue events are invalid."
+        ),
+        validation: fpResult.validation,
+      };
+    }
+
+    const mergedTempBlocks = mergeAppliedRescueBlocks(request);
+
+    // Pre-check availability expansion via availability.ts for explicit validation errors
+    const availCheck = computeWeekAvailability({
+      weekStartDate: request.weekStartDate,
+      availability: request.availability,
+      fixedCommitments: request.fixedCommitments,
+      cutoff: request.cutoff,
+      temporaryBlockedIntervals: request.temporaryBlockedIntervals,
+      rescueEvents: request.rescueEvents,
+    });
+    if (!availCheck.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          availCheck.validation.errors,
+          "Availability could not be computed for the supplied inputs."
+        ),
+        validation: availCheck.validation,
+      };
+    }
+
+    const previousSchedule = request.previousSchedule ?? null;
+    const nextVersion = previousSchedule ? previousSchedule.version + 1 : 1;
+    const generatedBy =
+      request.generatedBy ?? (previousSchedule ? "recalculate" : "initial_plan");
+    const generatedAt = request.generatedAt ?? new Date().toISOString();
+
+    const planResult = scheduleWeek({
+      weekStartDate: request.weekStartDate,
+      availability: request.availability,
+      fixedCommitments: request.fixedCommitments,
+      activities: request.activities,
+      progress: request.progress,
+      priorProgressTotals: request.priorProgressTotals,
+      cutoff: request.cutoff,
+      temporaryBlockedIntervals: mergedTempBlocks,
+      scheduleId: previousSchedule?.id,
+      version: nextVersion,
+      generatedAt,
+      generatedBy,
+    });
+
+    if (!planResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          planResult.validation.errors,
+          "Schedule could not be generated for the supplied inputs."
+        ),
+        validation: planResult.validation,
+      };
+    }
+
+    // Never return or store an unstamped schedule
+    const stampedSchedule = stampScheduleWithFingerprint(
+      planResult.schedule,
+      fpResult.fingerprint
+    );
+
+    const history =
+      request.previousHistory &&
+      request.previousHistory.scheduleId === stampedSchedule.id
+        ? resetHistoryOnConstraintsChange(request.previousHistory)
+        : createHistoryState(stampedSchedule.id);
+
+    return {
+      ok: true,
+      schedule: stampedSchedule,
+      history,
+      warnings: planResult.warnings,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unexpected error while generating your weekly schedule.",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Week Rescue Option Generation
+// ---------------------------------------------------------------------------
+
+export function generateRescueService(
+  request: GenerateRescueRequest
+): GenerateRescueResponse {
+  try {
+    if (!isRecord(request) || !isRecord(request.inputs)) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: "Rescue generation request must include currentSchedule, inputs, and event.",
+      };
+    }
+
+    const { currentSchedule, inputs, event, existingRescueEvents, generatedAt } =
+      request;
+
+    // Ensure the base schedule's fingerprint matches current pre-rescue inputs
+    const fpResult = safeComputeConstraintsFingerprint(
+      toFingerprintInput(inputs, {
+        rescueEvents: existingRescueEvents ?? inputs.rescueEvents,
+      })
+    );
+    if (!fpResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          fpResult.validation.errors,
+          "Current scheduling inputs are invalid."
+        ),
+        validation: fpResult.validation,
+      };
+    }
+
+    if (
+      !isValidConstraintsFingerprint(currentSchedule?.constraintsFingerprint) ||
+      currentSchedule.constraintsFingerprint !== fpResult.fingerprint
+    ) {
+      return {
+        ok: false,
+        reason: "stale_constraints",
+        message:
+          "Your inputs changed since the current schedule was generated. Recalculate your week before running Week Rescue.",
+      };
+    }
+
+    const rescueResult = generateRescueOptions({
+      currentSchedule,
+      schedulerInput: {
+        weekStartDate: inputs.weekStartDate,
+        availability: inputs.availability,
+        fixedCommitments: inputs.fixedCommitments,
+        activities: inputs.activities,
+        progress: inputs.progress,
+        priorProgressTotals: inputs.priorProgressTotals,
+        cutoff: inputs.cutoff,
+        temporaryBlockedIntervals: inputs.temporaryBlockedIntervals,
+      },
+      event,
+      existingRescueEvents: existingRescueEvents ?? inputs.rescueEvents,
+      generatedAt,
+    });
+
+    if (!rescueResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          rescueResult.validation.errors,
+          "Week Rescue options could not be generated."
+        ),
+        validation: rescueResult.validation,
+      };
+    }
+
+    return {
+      ok: true,
+      event: rescueResult.event,
+      recommendedOptionId: rescueResult.recommendedOptionId,
+      recommendationReason: rescueResult.recommendationReason,
+      deadlinesAtRisk: rescueResult.deadlinesAtRisk,
+      hasFullyFeasibleOption: rescueResult.hasFullyFeasibleOption,
+      warnings: rescueResult.warnings,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unexpected error while generating Week Rescue options.",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Apply Selected Week Rescue Option & Record History
+// ---------------------------------------------------------------------------
+
+export function applyRescueService(
+  request: ApplyRescueRequest
+): ApplyRescueResponse {
+  try {
+    if (!isRecord(request) || !isRecord(request.inputs) || !isRecord(request.event)) {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: "Invalid apply-rescue request.",
+      };
+    }
+
+    const { currentSchedule, history, inputs, event, selectedOptionId } = request;
+
+    if (!isRecord(currentSchedule) || !isValidConstraintsFingerprint(currentSchedule.constraintsFingerprint)) {
+      return {
+        ok: false,
+        reason: "stale_constraints",
+        message:
+          "Cannot apply Week Rescue because the current schedule does not carry a valid constraints fingerprint. Recalculate your week first.",
+      };
+    }
+
+    if (event.status !== "pending") {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: `Only pending Week Rescue events can be applied (received "${String(event.status)}").`,
+      };
+    }
+
+    if (event.sourceScheduleVersion !== currentSchedule.version) {
+      return {
+        ok: false,
+        reason: "version_conflict",
+        message: `This rescue plan was generated for schedule v${event.sourceScheduleVersion}, but current schedule is v${currentSchedule.version}. Regenerate recovery options.`,
+      };
+    }
+
+    const chosenOption = Array.isArray(event.options)
+      ? event.options.find((opt) => opt.id === selectedOptionId)
+      : undefined;
+
+    if (!chosenOption) {
+      return {
+        ok: false,
+        reason: "option_not_found",
+        message: `Recovery option "${String(selectedOptionId)}" was not found on rescue event "${event.id}".`,
+      };
+    }
+
+    const resolvedAt = request.resolvedAt ?? new Date().toISOString();
+    const appliedEvent: WeekRescueEvent = {
+      ...structuredClone(event),
+      status: "applied",
+      appliedOptionId: chosenOption.id,
+      resolvedAt,
+    };
+
+    const appliedRescueEvents = upsertRescueEvent(inputs.rescueEvents, appliedEvent);
+    const appliedCutoff: SchedulingCutoff = {
+      effectiveDate: event.effectiveDate,
+      effectiveMinute: event.effectiveMinute,
+    };
+
+    const beforeInputs = toFingerprintInput(inputs);
+    const appliedInputs = toFingerprintInput(inputs, {
+      cutoff: appliedCutoff,
+      rescueEvents: appliedRescueEvents,
+    });
+
+    const recorded = recordScheduleChange({
+      history,
+      beforeSnapshot: currentSchedule,
+      afterSnapshot: chosenOption.resultingSchedule,
+      actionType: "apply_week_rescue",
+      summary: `Applied Week Rescue: ${chosenOption.label}`,
+      diff: chosenOption.diff,
+      beforeInputs,
+      currentInputs: appliedInputs,
+      expectedVersion: currentSchedule.version,
+      rescueEventId: event.id,
+      appliedOptionId: chosenOption.id,
+      createdAt: resolvedAt,
+    });
+
+    if (!recorded.ok) {
+      return {
+        ok: false,
+        reason: recorded.reason,
+        message: recorded.message,
+        ...(recorded.validation ? { validation: recorded.validation } : {}),
+      };
+    }
+
+    return {
+      ok: true,
+      schedule: recorded.schedule,
+      history: recorded.history,
+      rescueEvents: appliedRescueEvents,
+      appliedCutoff,
+      previousCutoff: inputs.cutoff ? { ...inputs.cutoff } : null,
+      entry: recorded.entry,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unexpected error while applying the selected Week Rescue option.",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Safe Undo & Re-apply (Redo)
+// ---------------------------------------------------------------------------
+
+function resolveCutoffAfterUndo(
+  nextHistory: ScheduleHistoryState,
+  nextRescueEvents: WeekRescueEvent[],
+  fallbackCutoff: SchedulingCutoff | null
+): SchedulingCutoff | null {
+  const appliedById = new Map(
+    nextRescueEvents
+      .filter((evt) => evt.status === "applied")
+      .map((evt) => [evt.id, evt])
+  );
+
+  // 1. Prefer the top remaining rescue entry inside undoStack (exact LIFO order)
+  for (let i = nextHistory.undoStack.length - 1; i >= 0; i--) {
+    const entry = nextHistory.undoStack[i];
+    if (!entry.rescueEventId) continue;
+    const evt = appliedById.get(entry.rescueEventId);
+    if (evt) {
+      return {
+        effectiveDate: evt.effectiveDate,
+        effectiveMinute: evt.effectiveMinute,
+      };
+    }
+  }
+
+  // 2. Fallback if an older rescue entry was truncated past maxEntries
+  if (appliedById.size > 0) {
+    const remaining = [...appliedById.values()].sort((a, b) => {
+      const tA = a.resolvedAt ?? a.createdAt;
+      const tB = b.resolvedAt ?? b.createdAt;
+      if (tA !== tB) return tA > tB ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    const latest = remaining[0];
+    return {
+      effectiveDate: latest.effectiveDate,
+      effectiveMinute: latest.effectiveMinute,
+    };
+  }
+
+  // 3. No applied rescue remains — restore the baseline pre-rescue cutoff
+  return fallbackCutoff ? { ...fallbackCutoff } : null;
+}
+
+function applyRestoreService(
+  request: RestoreScheduleRequest,
+  direction: "undo" | "redo"
+): RestoreScheduleResponse {
+  try {
+    if (!isRecord(request) || !isRecord(request.inputs)) {
+      return {
+        ok: false,
+        reason: "stale_constraints",
+        message: "Restore request is malformed. Recalculate your week to continue safely.",
+      };
+    }
+
+    const restoreFn = direction === "undo" ? undoScheduleChange : redoScheduleChange;
+    const result = restoreFn({
+      history: request.history,
+      currentSchedule: request.currentSchedule,
+      currentInputs: toFingerprintInput(request.inputs),
+      expectedVersion: request.expectedVersion,
+    });
+
+    if (!result.ok) {
+      return result;
+    }
+
+    const nextRescueEvents = (request.inputs.rescueEvents ?? []).map((evt) =>
+      structuredClone(evt)
+    );
+    let nextCutoff: SchedulingCutoff | null = request.inputs.cutoff
+      ? { ...request.inputs.cutoff }
+      : null;
+    let cutoffUpdated = false;
+
+    if (result.updatedRescueEventStatus) {
+      const { rescueEventId, status } = result.updatedRescueEventStatus;
+      const target = nextRescueEvents.find((evt) => evt.id === rescueEventId);
+      if (target) {
+        target.status = status;
+        if (direction === "undo") {
+          nextCutoff = resolveCutoffAfterUndo(
+            result.history,
+            nextRescueEvents,
+            request.previousCutoff ?? null
+          );
+          cutoffUpdated = true;
+        } else {
+          nextCutoff = {
+            effectiveDate: target.effectiveDate,
+            effectiveMinute: target.effectiveMinute,
+          };
+          cutoffUpdated = true;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      schedule: result.schedule,
+      history: result.history,
+      rescueEvents: nextRescueEvents,
+      nextCutoff,
+      cutoffUpdated,
+      ...(result.updatedRescueEventStatus
+        ? { updatedRescueEventStatus: result.updatedRescueEventStatus }
+        : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message:
+        err instanceof Error
+          ? err.message
+          : `Unexpected error while trying to ${direction === "undo" ? "undo" : "re-apply"} your schedule.`,
+    };
+  }
+}
+
+export function undoScheduleService(
+  request: RestoreScheduleRequest
+): RestoreScheduleResponse {
+  return applyRestoreService(request, "undo");
+}
+
+export function redoScheduleService(
+  request: RestoreScheduleRequest
+): RestoreScheduleResponse {
+  return applyRestoreService(request, "redo");
+}

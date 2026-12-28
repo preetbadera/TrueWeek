@@ -1,0 +1,349 @@
+/**
+ * TrueWeek Planner — Client-Safe Shared Types & Action Contracts
+ *
+ * Reuses approved scheduling engine types via type-only imports only.
+ * Never imports runtime modules from `src/lib/scheduler/*`.
+ */
+
+import type {
+  Activity,
+  ActivityCategory,
+  ActivityProgress,
+  AvailabilitySettings,
+  EntityId,
+  FixedCommitment,
+  FixedCommitmentType,
+  IsoDate,
+  IsoTimestamp,
+  PriorProgressTotals,
+  ScheduleHistoryEntry,
+  ScheduleHistoryState,
+  SchedulingCutoff,
+  TemporaryBlockedInterval,
+  ValidationIssue,
+  ValidationResult,
+  WeeklySchedule,
+  WeekRescueEvent,
+} from "../scheduler/types";
+
+export type {
+  Activity,
+  ActivityCategory,
+  ActivityProgress,
+  AvailabilitySettings,
+  EntityId,
+  FixedCommitment,
+  FixedCommitmentType,
+  IsoDate,
+  IsoTimestamp,
+  PriorProgressTotals,
+  ScheduleHistoryEntry,
+  ScheduleHistoryState,
+  SchedulingCutoff,
+  TemporaryBlockedInterval,
+  ValidationIssue,
+  ValidationResult,
+  WeeklySchedule,
+  WeekRescueEvent,
+};
+
+/**
+ * Full client-side workspace state persisted locally for the first MVP.
+ * Sent explicitly to stateless Server Actions on each scheduling/history operation.
+ */
+export interface PlannerWorkspaceState {
+  schemaVersion: 1;
+  weekStartDate: IsoDate;
+  availability: AvailabilitySettings;
+  fixedCommitments: FixedCommitment[];
+  activities: Activity[];
+  progress: ActivityProgress[];
+  priorProgressTotals: PriorProgressTotals[];
+  cutoff?: SchedulingCutoff;
+  /**
+   * Cutoff active right before the latest Week Rescue was applied, so Undo can
+   * deterministically restore the pre-rescue state without server memory.
+   */
+  preRescueCutoff?: SchedulingCutoff | null;
+  temporaryBlockedIntervals: TemporaryBlockedInterval[];
+  rescueEvents: WeekRescueEvent[];
+  schedule: WeeklySchedule | null;
+  history: ScheduleHistoryState | null;
+  /** True when the student edited constraints after the current schedule was generated. */
+  needsRecalculation: boolean;
+}
+
+/** Serializable snapshot of all inputs used by the scheduler & fingerprint. */
+export interface PlannerInputsPayload {
+  weekStartDate: IsoDate;
+  availability: AvailabilitySettings;
+  fixedCommitments: FixedCommitment[];
+  activities: Activity[];
+  progress?: ActivityProgress[];
+  priorProgressTotals?: PriorProgressTotals[];
+  cutoff?: SchedulingCutoff;
+  temporaryBlockedIntervals?: TemporaryBlockedInterval[];
+  rescueEvents?: WeekRescueEvent[];
+}
+
+export interface DeadlineRiskSummary {
+  optionId: EntityId;
+  activityId: EntityId;
+  activityTitle: string;
+  dueDate: IsoDate;
+  shortfallMinutes: number;
+  targetMode: Activity["target"]["mode"];
+}
+
+// ---------------------------------------------------------------------------
+// 1. Plan / Recalculate Week
+// ---------------------------------------------------------------------------
+
+export interface PlanWeekRequest extends PlannerInputsPayload {
+  /** Present when recalculating an existing week so versions strictly advance. */
+  previousSchedule?: WeeklySchedule | null;
+  previousHistory?: ScheduleHistoryState | null;
+  generatedBy?: "initial_plan" | "recalculate";
+  generatedAt?: IsoTimestamp;
+}
+
+export type CloudPersistenceStatus =
+  | { mode: "guest" }
+  | {
+      mode: "authenticated_ready";
+      weekStartDate: IsoDate;
+      hasSchedule: boolean;
+      version: number | null;
+    }
+  | { mode: "authenticated_pending_import"; weekStartDate: IsoDate }
+  | { mode: "auth_unavailable"; message: string }
+  | { mode: "cloud_error"; message: string };
+
+export interface ImportPreviewCloudInfo {
+  exists: boolean;
+  weekStartDate: IsoDate;
+  hasAvailability: boolean;
+  fixedCommitmentCount: number;
+  logicalCommitmentCount: number;
+  activityCount: number;
+  progressCount: number;
+  priorProgressCount: number;
+  hasSchedule: boolean;
+  scheduleVersion: number | null;
+  rescueEventCount: number;
+  historyEntryCount: number;
+  needsRecalculation: boolean;
+}
+
+export type PreviewImportResponse =
+  | {
+      ok: true;
+      preview: import("./import-preview").ImportPreviewSummary;
+      cloud: ImportPreviewCloudInfo;
+    }
+  | {
+      ok: false;
+      reason:
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "validation_failed"
+        | "database_error"
+        | "internal_error";
+      message: string;
+    };
+
+export interface ImportGuestPlanRequest {
+  workspace: PlannerWorkspaceState;
+  mode: "import_if_empty" | "replace_existing";
+  confirmReplace?: boolean;
+  expectedCloudVersion?: number | null;
+}
+
+export type ImportGuestPlanResponse =
+  | {
+      ok: true;
+      workspace: PlannerWorkspaceState;
+      cloudStatus: Extract<CloudPersistenceStatus, { mode: "authenticated_ready" }>;
+      mappedIdCount: number;
+      replacedExisting: boolean;
+    }
+  | {
+      ok: false;
+      reason:
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "validation_failed"
+        | "conflict"
+        | "version_conflict"
+        | "confirmation_required"
+        | "database_error"
+        | "internal_error";
+      message: string;
+      preview?: import("./import-preview").ImportPreviewSummary;
+    };
+
+export type SavePlannerDataResponse<T> =
+  | {
+      ok: true;
+      data: T;
+      needsRecalculation: true;
+    }
+  | {
+      ok: false;
+      reason:
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "validation_failed"
+        | "conflict"
+        | "database_error"
+        | "internal_error";
+      message: string;
+    };
+
+export type PlanWeekResponse =
+  | {
+      ok: true;
+      schedule: WeeklySchedule;
+      history: ScheduleHistoryState;
+      warnings: ValidationIssue[];
+      persistence?: "guest" | "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "validation_failed"
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "version_conflict"
+        | "database_error"
+        | "internal_error";
+      message: string;
+      validation?: ValidationResult;
+    };
+
+// ---------------------------------------------------------------------------
+// 2. Generate Week Rescue Options
+// ---------------------------------------------------------------------------
+
+export interface GenerateRescueRequest {
+  currentSchedule: WeeklySchedule;
+  inputs: PlannerInputsPayload;
+  event: WeekRescueEvent;
+  existingRescueEvents?: WeekRescueEvent[];
+  generatedAt?: IsoTimestamp;
+}
+
+export type GenerateRescueResponse =
+  | {
+      ok: true;
+      event: WeekRescueEvent;
+      recommendedOptionId: EntityId | null;
+      recommendationReason: string;
+      deadlinesAtRisk: DeadlineRiskSummary[];
+      hasFullyFeasibleOption: boolean;
+      warnings: ValidationIssue[];
+      persistence?: "guest" | "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "validation_failed"
+        | "stale_constraints"
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "version_conflict"
+        | "database_error"
+        | "internal_error";
+      message: string;
+      validation?: ValidationResult;
+    };
+
+// ---------------------------------------------------------------------------
+// 3. Apply Selected Week Rescue Option
+// ---------------------------------------------------------------------------
+
+export interface ApplyRescueRequest {
+  currentSchedule: WeeklySchedule;
+  history: ScheduleHistoryState;
+  inputs: PlannerInputsPayload;
+  /** Pending WeekRescueEvent containing the generated `options[]`. */
+  event: WeekRescueEvent;
+  selectedOptionId: EntityId;
+  resolvedAt?: IsoTimestamp;
+}
+
+export type ApplyRescueResponse =
+  | {
+      ok: true;
+      schedule: WeeklySchedule;
+      history: ScheduleHistoryState;
+      rescueEvents: WeekRescueEvent[];
+      appliedCutoff: SchedulingCutoff;
+      previousCutoff: SchedulingCutoff | null;
+      entry: ScheduleHistoryEntry;
+      persistence?: "guest" | "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "invalid_state"
+        | "validation_failed"
+        | "version_conflict"
+        | "stale_constraints"
+        | "option_not_found"
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "database_error"
+        | "internal_error";
+      message: string;
+      validation?: ValidationResult;
+    };
+
+// ---------------------------------------------------------------------------
+// 4. Safe Undo / Re-apply (Redo)
+// ---------------------------------------------------------------------------
+
+export interface RestoreScheduleRequest {
+  history: ScheduleHistoryState;
+  currentSchedule: WeeklySchedule;
+  inputs: PlannerInputsPayload;
+  expectedVersion: number;
+  /**
+   * Optional pre-rescue cutoff to restore when undoing a Week Rescue event
+   * (e.g. `workspace.preRescueCutoff`).
+   */
+  previousCutoff?: SchedulingCutoff | null;
+}
+
+export type RestoreScheduleResponse =
+  | {
+      ok: true;
+      schedule: WeeklySchedule;
+      history: ScheduleHistoryState;
+      rescueEvents: WeekRescueEvent[];
+      nextCutoff: SchedulingCutoff | null;
+      cutoffUpdated: boolean;
+      updatedRescueEventStatus?: {
+        rescueEventId: EntityId;
+        status: "reverted" | "applied";
+      };
+      persistence?: "guest" | "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "stack_empty"
+        | "validation_failed"
+        | "version_conflict"
+        | "stale_constraints"
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "database_error"
+        | "internal_error";
+      message: string;
+    };
