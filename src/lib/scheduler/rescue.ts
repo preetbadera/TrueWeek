@@ -92,6 +92,13 @@ export interface GenerateRescueOptionsInput {
    * events are strictly ignored.
    */
   existingRescueEvents?: WeekRescueEvent[];
+  /**
+   * Optional IDs of `status === "scheduled"` activity sessions explicitly
+   * marked missed by the student for this rescue event. Never mutates
+   * `currentSchedule`; candidate options treat only these sessions as
+   * `status: "missed"` so `engine.ts` reschedules their work cleanly.
+   */
+  missedSessionIds?: EntityId[];
   /** Optional deterministic audit timestamp (defaults to `event.createdAt`). */
   generatedAt?: IsoTimestamp;
 }
@@ -813,6 +820,100 @@ export function generateRescueOptions(
 
   const { currentSchedule, schedulerInput, event } = input;
   const weekStartDate = schedulerInput.weekStartDate;
+
+  // Validate optional explicit missedSessionIds (never allow fixed commitments,
+  // breaks, already-completed, already-missed, or unknown IDs).
+  const missedIdSet = new Set<EntityId>();
+  if (input.missedSessionIds !== undefined) {
+    if (!Array.isArray(input.missedSessionIds)) {
+      return {
+        ok: false,
+        validation: {
+          valid: false,
+          errors: [
+            {
+              severity: "error",
+              code: "INVALID_MISSED_SESSION_IDS",
+              field: "missedSessionIds",
+              message: "missedSessionIds must be an array of session IDs.",
+            },
+          ],
+          warnings: validation.warnings,
+        },
+      };
+    }
+    const sessionsById = new Map(currentSchedule.sessions.map((s) => [s.id, s]));
+    for (const sid of input.missedSessionIds) {
+      const target = sessionsById.get(sid);
+      if (!target) {
+        return {
+          ok: false,
+          validation: {
+            valid: false,
+            errors: [
+              {
+                severity: "error",
+                code: "MISSED_SESSION_NOT_FOUND",
+                field: "missedSessionIds",
+                message: `Session "${String(sid)}" was not found in the current schedule.`,
+              },
+            ],
+            warnings: validation.warnings,
+          },
+        };
+      }
+      if (target.sourceType !== "activity" || target.isLocked) {
+        return {
+          ok: false,
+          validation: {
+            valid: false,
+            errors: [
+              {
+                severity: "error",
+                code: "FIXED_SESSION_CANNOT_BE_MISSED",
+                field: "missedSessionIds",
+                message: "Fixed commitments and protected breaks cannot be marked missed.",
+              },
+            ],
+            warnings: validation.warnings,
+          },
+        };
+      }
+      if (target.status !== "scheduled") {
+        return {
+          ok: false,
+          validation: {
+            valid: false,
+            errors: [
+              {
+                severity: "error",
+                code: "SESSION_NOT_SCHEDULED",
+                field: "missedSessionIds",
+                message: `Session "${target.title}" is already "${target.status}" and cannot be marked missed again.`,
+              },
+            ],
+            warnings: validation.warnings,
+          },
+        };
+      }
+      missedIdSet.add(sid);
+    }
+  }
+
+  // Clone currentSchedule internally with ONLY explicitly selected sessions
+  // flipped to `status: "missed"` — caller's `currentSchedule` is never mutated.
+  const effectiveSourceSchedule: WeeklySchedule =
+    missedIdSet.size > 0
+      ? {
+          ...currentSchedule,
+          sessions: currentSchedule.sessions.map((s) =>
+            s.sourceType === "activity" && missedIdSet.has(s.id)
+              ? { ...s, timeRange: { ...s.timeRange }, status: "missed" as const }
+              : s
+          ),
+        }
+      : currentSchedule;
+
   const weekDates = Array.from({ length: 7 }, (_, i) => addDaysToIsoDate(weekStartDate, i));
   const weekEndDate = weekDates[6];
   const restDays = new Set<number>(
@@ -944,7 +1045,7 @@ export function generateRescueOptions(
       spec.activities.some((a) => a.id === p.activityId)
     );
     const preservedSessions = selectPreservedSessions({
-      previousSchedule: currentSchedule,
+      previousSchedule: effectiveSourceSchedule,
       weekStartDate,
       availability: schedulerInput.availability,
       fixedCommitments: schedulerInput.fixedCommitments,

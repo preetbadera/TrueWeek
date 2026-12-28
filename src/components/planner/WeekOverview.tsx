@@ -9,6 +9,10 @@ import {
   formatDuration,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
+import {
+  computeHonestWeekBreakdown,
+  getLocalNowInTimezone,
+} from "@/lib/planner/session-status";
 import type {
   ActivityCategory,
   IsoDate,
@@ -56,13 +60,6 @@ export function formatWeekRange(weekStartDate: IsoDate): string {
   return `${startMonth} ${sd}, ${sy} – ${endMonth} ${ed}, ${ey}`;
 }
 
-function getLocalTodayIso(): IsoDate {
-  const now = new Date();
-  return `${String(now.getFullYear()).padStart(4, "0")}-${String(
-    now.getMonth() + 1
-  ).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-}
-
 function formatDayShort(isoDate: IsoDate, weekStartDate: IsoDate): string {
   for (let i = 0; i < 7; i += 1) {
     if (addIsoDays(weekStartDate, i) === isoDate) {
@@ -86,25 +83,14 @@ export default function WeekOverview({
   onOpenRescue,
   onOpenActivities,
 }: WeekOverviewProps) {
-  const { summary, activitySummaries, sessions } = schedule;
-
-  const totalTargetMinutes = activitySummaries.reduce(
-    (sum, item) => sum + item.targetMinutes,
-    0
-  );
-  const totalCoveredMinutes = activitySummaries.reduce(
-    (sum, item) => sum + item.completedMinutes + item.scheduledMinutes,
-    0
-  );
-  const goalPercent =
-    totalTargetMinutes > 0
-      ? Math.min(100, Math.round((totalCoveredMinutes / totalTargetMinutes) * 100))
-      : 100;
+  const { summary, sessions } = schedule;
+  const nowInTz = getLocalNowInTimezone(schedule.timezone);
+  const breakdown = computeHonestWeekBreakdown(schedule, nowInTz);
 
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
   );
-  const todayIso = getLocalTodayIso();
+  const todayIso = nowInTz.date;
   const isTodayInWeek = weekDates.includes(todayIso);
   const focusDate = isTodayInWeek
     ? todayIso
@@ -126,24 +112,29 @@ export default function WeekOverview({
         <div className="rounded-2xl border border-[#CFE3D6] bg-white p-4 shadow-[0_6px_24px_-18px_rgba(8,45,28,0.18)]">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[#567565]">
-              Goals covered
+              Completed
             </span>
             <span className="font-mono text-xs font-semibold text-[#14532D]">
-              {goalPercent}%
+              {breakdown.completedPercent}%
             </span>
           </div>
           <p className="mt-1.5 text-xl font-semibold tracking-tight text-[#082D1C]">
-            {formatDuration(summary.scheduledActivityMinutes)}
+            {formatDuration(breakdown.completedMinutes)}
           </p>
           <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-[#E6F1E9]">
             <div
               className="h-full rounded-full bg-[#14532D] transition-all duration-300"
-              style={{ width: `${goalPercent}%` }}
+              style={{ width: `${breakdown.completedPercent}%` }}
             />
           </div>
           <p className="mt-1.5 text-[11px] text-[#567565]">
-            Planned across {activitySummaries.length}{" "}
-            {activitySummaries.length === 1 ? "activity" : "activities"}
+            {formatDuration(breakdown.upcomingPlannedMinutes)} upcoming
+            {breakdown.needsCheckinMinutes > 0
+              ? ` · ${formatDuration(breakdown.needsCheckinMinutes)} needs check-in`
+              : ""}
+            {breakdown.missedMinutes > 0
+              ? ` · ${formatDuration(breakdown.missedMinutes)} missed`
+              : ""}
           </p>
         </div>
 
@@ -179,7 +170,7 @@ export default function WeekOverview({
 
         <div
           className={`rounded-2xl border p-4 shadow-[0_6px_24px_-18px_rgba(8,45,28,0.18)] ${
-            summary.isFullyFeasible
+            breakdown.isAllClear
               ? "border-[#BBF7D0] bg-[#ECFDF5]"
               : "border-amber-200 bg-amber-50/90"
           }`}
@@ -187,27 +178,31 @@ export default function WeekOverview({
           <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[11px] font-medium ${
-                summary.isFullyFeasible ? "text-[#14532D]" : "text-amber-900"
+                breakdown.isAllClear ? "text-[#14532D]" : "text-amber-900"
               }`}
             >
               Week status
             </span>
             <CheckCircleIcon
               className={`h-3.5 w-3.5 ${
-                summary.isFullyFeasible ? "text-[#14532D]" : "text-amber-700"
+                breakdown.isAllClear ? "text-[#14532D]" : "text-amber-700"
               }`}
             />
           </div>
           <p
             className={`mt-1.5 text-xl font-semibold tracking-tight ${
-              summary.isFullyFeasible ? "text-[#082D1C]" : "text-amber-950"
+              breakdown.isAllClear ? "text-[#082D1C]" : "text-amber-950"
             }`}
           >
-            {summary.isFullyFeasible
+            {breakdown.isAllClear
               ? "All fits"
-              : `${formatDuration(summary.totalShortfallMinutes)} short`}
+              : summary.totalShortfallMinutes > 0
+                ? `${formatDuration(summary.totalShortfallMinutes)} short`
+                : breakdown.missedCount > 0
+                  ? `${breakdown.missedCount} missed`
+                  : `${breakdown.needsCheckinCount} to check in`}
           </p>
-          {summary.isFullyFeasible ? (
+          {breakdown.isAllClear ? (
             <button
               type="button"
               onClick={onOpenRescue}
@@ -215,7 +210,7 @@ export default function WeekOverview({
             >
               Need to adjust? Open Week Rescue →
             </button>
-          ) : (
+          ) : summary.totalShortfallMinutes > 0 || breakdown.missedCount > 0 ? (
             <button
               type="button"
               onClick={onOpenRescue}
@@ -223,6 +218,10 @@ export default function WeekOverview({
             >
               Compare recovery options →
             </button>
+          ) : (
+            <p className="mt-2 text-[11px] font-medium text-amber-900">
+              Mark ended sessions Done or Missed below.
+            </p>
           )}
         </div>
       </div>

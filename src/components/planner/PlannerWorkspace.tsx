@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
 import {
+  markSessionStatusAction,
   planWeekAction,
   redoScheduleAction,
   saveActivitiesAction,
@@ -29,6 +30,7 @@ import {
   getCurrentMondayIso,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
+import { getLocalNowInTimezone } from "@/lib/planner/session-status";
 import {
   loadWorkspaceFromStorage,
   saveWorkspaceToStorage,
@@ -205,6 +207,9 @@ function PlannerWorkspaceLoaded({
   const [resetKey, setResetKey] = useState(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
+  const [checkingInSessionId, setCheckingInSessionId] = useState<string | null>(
+    null
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<ValidationIssue[]>(
     []
@@ -423,6 +428,7 @@ function PlannerWorkspaceLoaded({
       schedule: response.schedule,
       history: response.history,
       rescueEvents: response.rescueEvents,
+      progress: response.progressUpdated ? response.progress : workspace.progress,
       cutoff: response.appliedCutoff,
       // Keep the original baseline cutoff when stacking Rescue B on top of Rescue A
       preRescueCutoff: hadPriorApplied
@@ -504,6 +510,9 @@ function PlannerWorkspaceLoaded({
         schedule: response.schedule,
         history: response.history,
         rescueEvents: response.rescueEvents,
+        progress: response.progressUpdated
+          ? response.progress
+          : workspace.progress,
         cutoff: response.cutoffUpdated
           ? response.nextCutoff ?? undefined
           : workspace.cutoff,
@@ -525,6 +534,89 @@ function PlannerWorkspaceLoaded({
       );
     } finally {
       setIsRestoring(false);
+    }
+  }
+
+  async function handleCheckinSession(
+    sessionId: string,
+    newStatus: "completed" | "missed"
+  ) {
+    if (
+      !workspace.schedule ||
+      checkingInSessionId !== null ||
+      isGenerating ||
+      isRestoring
+    ) {
+      return;
+    }
+
+    setCheckingInSessionId(sessionId);
+    setErrorMessage(null);
+    setValidationErrors([]);
+    setStatusNotice(null);
+
+    try {
+      const response = await markSessionStatusAction({
+        currentSchedule: workspace.schedule,
+        history: workspace.history,
+        inputs: {
+          weekStartDate: workspace.weekStartDate,
+          availability: workspace.availability,
+          fixedCommitments: workspace.fixedCommitments,
+          activities: workspace.activities,
+          progress: workspace.progress,
+          priorProgressTotals: workspace.priorProgressTotals,
+          cutoff: workspace.cutoff,
+          temporaryBlockedIntervals: workspace.temporaryBlockedIntervals,
+          rescueEvents: workspace.rescueEvents,
+        },
+        sessionId,
+        newStatus,
+        now: getLocalNowInTimezone(workspace.availability.timezone),
+      });
+
+      if (!response || typeof response.ok !== "boolean") {
+        setErrorMessage(
+          "Received an unexpected response while saving your check-in. Nothing was changed."
+        );
+        return;
+      }
+
+      if (!response.ok) {
+        setErrorMessage(response.message);
+        return;
+      }
+
+      if (isCloudReady && response.persistence !== "cloud") {
+        setErrorMessage(
+          "Your session expired before this check-in could be saved to your account. Sign in again to continue — your cloud plan was not changed."
+        );
+        return;
+      }
+
+      const nextWorkspace: PlannerWorkspaceState = {
+        ...workspace,
+        schedule: response.schedule,
+        history: response.history,
+        progress: response.progress,
+        needsRecalculation: false,
+      };
+      persistWorkspace(nextWorkspace);
+      setStatusNotice(
+        newStatus === "completed"
+          ? `Marked session Done${
+              response.persistence === "cloud" ? " (saved to your account)" : ""
+            } — your progress was updated and earlier Undo snapshots were cleared so newer progress stays safe.`
+          : `Marked session Missed${
+              response.persistence === "cloud" ? " (saved to your account)" : ""
+            } — open Week Rescue anytime to reschedule it. Earlier Undo snapshots were cleared so newer progress stays safe.`
+      );
+    } catch {
+      setErrorMessage(
+        "Unable to save your check-in right now. Nothing was changed."
+      );
+    } finally {
+      setCheckingInSessionId(null);
     }
   }
 
@@ -1016,6 +1108,8 @@ function PlannerWorkspaceLoaded({
                       restDays={restDays}
                       cutoff={workspace.cutoff}
                       isGenerating={isGenerating}
+                      checkingInSessionId={checkingInSessionId}
+                      onCheckinSession={handleCheckinSession}
                       onGenerate={handleGeneratePlan}
                       onLoadSample={handleLoadSampleWeek}
                     />
@@ -1036,6 +1130,8 @@ function PlannerWorkspaceLoaded({
                         restDays={restDays}
                         cutoff={workspace.cutoff}
                         isGenerating={isGenerating}
+                        checkingInSessionId={checkingInSessionId}
+                        onCheckinSession={handleCheckinSession}
                         onGenerate={handleGeneratePlan}
                         onLoadSample={handleLoadSampleWeek}
                       />

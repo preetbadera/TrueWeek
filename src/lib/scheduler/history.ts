@@ -457,9 +457,18 @@ function buildCanonicalPayload(input: FingerprintInput) {
     })
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  // 5. Relevant ActivityProgress for this week & active activities (exclude id & updatedAt)
+  // 5. Relevant ActivityProgress for this week & active activities (exclude id & updatedAt;
+  // omit all-zero empty records so [] and {0m, 0u, 0 missed, {}} hash identically across Undo/Re-apply)
   const progress = (input.progress ?? [])
-    .filter((p) => p.weekStartDate === weekStartDate && activeActivityIds.has(p.activityId))
+    .filter(
+      (p) =>
+        p.weekStartDate === weekStartDate &&
+        activeActivityIds.has(p.activityId) &&
+        (p.completedMinutes !== 0 ||
+          p.completedUnits !== 0 ||
+          p.missedMinutes !== 0 ||
+          Object.keys(p.completedByDate).length > 0)
+    )
     .map((p) => {
       const sortedDates = Object.keys(p.completedByDate).sort();
       const completedByDate: Record<string, { completedMinutes: number; completedUnits: number }> = {};

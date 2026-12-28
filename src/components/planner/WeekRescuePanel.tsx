@@ -7,9 +7,14 @@ import {
 } from "@/app/planner/actions";
 import { ClockIcon } from "@/components/Icons";
 import {
+  formatDuration,
   minutesToTimeLabel,
   timeInputToMinutes,
 } from "@/lib/planner/format";
+import {
+  getEligibleCheckinSessions,
+  getLocalNowInTimezone,
+} from "@/lib/planner/session-status";
 import type {
   ApplyRescueResponse,
   DeadlineRiskSummary,
@@ -85,40 +90,6 @@ function addIsoDays(isoDate: IsoDate, offset: number): IsoDate {
   return `${String(dt.getUTCFullYear()).padStart(4, "0")}-${String(
     dt.getUTCMonth() + 1
   ).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
-}
-
-function getLocalNowInTimezone(timezone: string): {
-  date: IsoDate;
-  minute: number;
-  timeInput: string;
-} {
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: timezone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(new Date());
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-    const rawHour = Number(get("hour"));
-    const hour = rawHour === 24 ? 0 : rawHour;
-    const min = Number(get("minute"));
-    const date = `${get("year")}-${get("month")}-${get("day")}`;
-    const timeInput = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
-    return { date, minute: hour * 60 + min, timeInput };
-  } catch {
-    const now = new Date();
-    const date = `${String(now.getFullYear()).padStart(4, "0")}-${String(
-      now.getMonth() + 1
-    ).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-    const hour = now.getHours();
-    const min = now.getMinutes();
-    const timeInput = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
-    return { date, minute: hour * 60 + min, timeInput };
-  }
 }
 
 function getDefaultRecoveryCutoff(workspace: PlannerWorkspaceState): {
@@ -268,6 +239,9 @@ export default function WeekRescuePanel({
   const [blockedReason, setBlockedReason] = useState("");
 
   const [affectedActivityIds, setAffectedActivityIds] = useState<string[]>([]);
+  const [selectedMissedSessionIds, setSelectedMissedSessionIds] = useState<
+    string[]
+  >([]);
   const [showMoreOptions, setShowMoreOptions] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
@@ -286,6 +260,18 @@ export default function WeekRescuePanel({
   const appliedRescues = workspace.rescueEvents.filter(
     (e) => e.status === "applied"
   );
+  const eligibleMissedSessions = workspace.schedule
+    ? getEligibleCheckinSessions(
+        workspace.schedule,
+        getLocalNowInTimezone(workspace.availability.timezone)
+      )
+    : [];
+
+  function toggleMissedSession(id: string) {
+    setSelectedMissedSessionIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
 
   const currentTriggerMeta =
     TRIGGER_OPTIONS.find((t) => t.value === triggerType) ?? TRIGGER_OPTIONS[0];
@@ -348,6 +334,20 @@ export default function WeekRescuePanel({
       }
     }
 
+    if (
+      triggerType === "missed_session" &&
+      selectedMissedSessionIds.length === 0 &&
+      !hasBlockedWindow
+    ) {
+      localErrors.push({
+        severity: "error",
+        code: "MISSING_MISSED_SELECTION",
+        field: "missedSessionIds",
+        message:
+          "Select at least one missed session (or block a time window) so TrueWeek knows what to recover.",
+      });
+    }
+
     if (localErrors.length > 0 || effMin === null) {
       setValidationErrors(localErrors);
       setErrorMessage(localErrors[0]?.message ?? "Please check your inputs.");
@@ -381,6 +381,10 @@ export default function WeekRescuePanel({
         inputs: buildInputsPayload(workspace),
         event: pendingEvent,
         existingRescueEvents: workspace.rescueEvents,
+        ...(triggerType === "missed_session" &&
+        selectedMissedSessionIds.length > 0
+          ? { missedSessionIds: [...selectedMissedSessionIds] }
+          : {}),
       });
 
       if (!response || typeof response !== "object" || typeof response.ok !== "boolean") {
@@ -469,6 +473,7 @@ export default function WeekRescuePanel({
       setTriggerSummary("");
       setBlockedReason("");
       setAffectedActivityIds([]);
+      setSelectedMissedSessionIds([]);
       onApplied(response);
     } catch {
       setModalError(
@@ -602,6 +607,55 @@ export default function WeekRescuePanel({
                   </select>
                 </div>
               </div>
+
+              {/* Explicit missed-session picker (never auto-selected) */}
+              {triggerType === "missed_session" && (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50/75 p-4">
+                  <p className="text-xs font-semibold text-amber-950">
+                    Which planned session(s) did you miss?
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-amber-900">
+                    Pick only the ended sessions you actually missed. Unchecked
+                    sessions stay untouched.
+                  </p>
+                  {eligibleMissedSessions.length === 0 ? (
+                    <p className="mt-2 rounded-xl border border-dashed border-amber-300 bg-white px-3 py-2 text-xs text-amber-900">
+                      No ended unconfirmed activity sessions yet in your
+                      configured timezone ({workspace.availability.timezone}).
+                      You can still block unavailable time below.
+                    </p>
+                  ) : (
+                    <ul className="mt-2.5 space-y-1.5">
+                      {eligibleMissedSessions.map((sess) => {
+                        const checked = selectedMissedSessionIds.includes(
+                          sess.id
+                        );
+                        return (
+                          <li key={sess.id}>
+                            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs text-[#082D1C] hover:border-amber-400">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleMissedSession(sess.id)}
+                                className="accent-[#14532D]"
+                              />
+                              <span className="min-w-0 flex-1 font-semibold">
+                                {sess.title}
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] text-[#3F5E4E]">
+                                {sess.date}{" "}
+                                {minutesToTimeLabel(sess.timeRange.startMinute)}
+                                –{minutesToTimeLabel(sess.timeRange.endMinute)} (
+                                {formatDuration(sess.durationMinutes)})
+                              </span>
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
 
               {/* Optional lost time window */}
               <div className="rounded-2xl border border-[#DCECE1] bg-[#F6FBF7] p-4">

@@ -172,6 +172,8 @@ export interface CommitScheduleTransitionInput {
   history: ScheduleHistoryState;
   /** Optional rescue events to upsert atomically inside the same transaction. */
   rescueEvents?: WeekRescueEvent[];
+  /** Optional activity progress records to upsert atomically inside the same transaction. */
+  progress?: ActivityProgress[];
   /** Optional workspace state to upsert atomically inside the same transaction. */
   workspace?: Omit<UpsertWeekWorkspaceInput, "weekStartDate">;
 }
@@ -2080,6 +2082,27 @@ export function createPlannerRepository(deps: PlannerRepositoryDeps) {
           validateWorkspaceFields(input.workspace);
         }
 
+        const progressInput = input.progress;
+        if (progressInput !== undefined) {
+          if (!Array.isArray(progressInput)) {
+            throw fail("validation_failed", "progress must be an array.", {
+              field: "progress",
+            });
+          }
+          for (const p of progressInput) {
+            assertUuid(p.id, "progress.id");
+            assertUuid(p.activityId, "progress.activityId");
+            assertMondayDate(p.weekStartDate, "progress.weekStartDate");
+            if (p.weekStartDate !== weekStartDate) {
+              throw fail(
+                "validation_failed",
+                "progress.weekStartDate must match schedule weekStartDate.",
+                { field: "progress.weekStartDate" }
+              );
+            }
+          }
+        }
+
         // Deterministic lock order:
         //   1. week_workspaces
         //   2. weekly_schedules
@@ -2283,6 +2306,45 @@ export function createPlannerRepository(deps: PlannerRepositoryDeps) {
 
             if (deps.__internalBeforeHistoryWriteForTest) {
               await deps.__internalBeforeHistoryWriteForTest();
+            }
+
+            // 3b. Upsert updated activity_progress rows atomically when supplied
+            if (progressInput && progressInput.length > 0) {
+              const orderedProgress = [...progressInput].sort((a, b) =>
+                a.activityId < b.activityId ? -1 : a.activityId > b.activityId ? 1 : 0
+              );
+              for (const p of orderedProgress) {
+                await client.query(
+                  `
+                  insert into public.activity_progress (
+                    id, user_id, activity_id, week_start_date,
+                    completed_by_date, completed_minutes, completed_units,
+                    missed_minutes, updated_at
+                  ) values (
+                    $1, $2, $3, $4::date,
+                    $5::jsonb, $6, $7::numeric,
+                    $8, coalesce($9::timestamptz, now())
+                  )
+                  on conflict (user_id, activity_id, week_start_date) do update set
+                    completed_by_date = excluded.completed_by_date,
+                    completed_minutes = excluded.completed_minutes,
+                    completed_units = excluded.completed_units,
+                    missed_minutes = excluded.missed_minutes,
+                    updated_at = coalesce(excluded.updated_at, now())
+                  `,
+                  [
+                    p.id,
+                    userId,
+                    p.activityId,
+                    p.weekStartDate,
+                    JSON.stringify(p.completedByDate),
+                    p.completedMinutes,
+                    p.completedUnits,
+                    p.missedMinutes,
+                    p.updatedAt || null,
+                  ]
+                );
+              }
             }
 
             // 4. Replace undo/redo stacks atomically (avoids transient unique pos conflicts).

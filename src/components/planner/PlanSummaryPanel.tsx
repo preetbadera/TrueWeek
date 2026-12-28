@@ -5,6 +5,7 @@ import {
   formatDuration,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
+import { getActivitySummaryStatusDisplay } from "@/lib/planner/session-status";
 import type {
   PlannerWorkspaceState,
   ValidationIssue,
@@ -180,11 +181,10 @@ export default function PlanSummaryPanel({
           >
             {activitySummaries.map((item) => {
               const cat = CATEGORY_META[item.category] ?? CATEGORY_META.other;
-              const covered = item.completedMinutes + item.scheduledMinutes;
-              const percent =
-                item.targetMinutes > 0
-                  ? Math.min(100, Math.round((covered / item.targetMinutes) * 100))
-                  : 100;
+              const statusDisplay = getActivitySummaryStatusDisplay(
+                item,
+                formatDuration
+              );
 
               return (
                 <li
@@ -206,35 +206,34 @@ export default function PlanSummaryPanel({
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#DCECE1]">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${cat.dotClass}`}
-                      style={{ width: `${percent}%` }}
+                      style={{ width: `${statusDisplay.completedPercent}%` }}
                     />
                   </div>
 
                   <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-[#3F5E4E]">
                     <span className="font-mono font-semibold text-[#082D1C]">
+                      {formatDuration(item.completedMinutes)} done ·{" "}
                       {formatDuration(item.scheduledMinutes)} planned
-                      {item.completedMinutes > 0
-                        ? ` + ${formatDuration(item.completedMinutes)} done`
-                        : ""}
                     </span>
                     <span>of {formatDuration(item.targetMinutes)}</span>
                   </div>
 
-                  {item.shortfallMinutes > 0 ? (
+                  {statusDisplay.kind === "shortfall" ? (
                     <p className="mt-1 text-[10px] font-semibold text-amber-800">
-                      {formatDuration(item.shortfallMinutes)} short
-                      {item.targetMode === "minimum"
-                        ? item.hitMinimum
-                          ? " (minimum met)"
-                          : " (below minimum)"
-                        : ""}
+                      {statusDisplay.label}
                     </p>
-                  ) : (
+                  ) : statusDisplay.kind === "completed" ? (
                     <p className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-[#14532D]">
                       <CheckCircleIcon className="h-3 w-3" />
-                      {item.hitTarget
-                        ? "Target covered"
-                        : "Minimum target covered"}
+                      {statusDisplay.label}
+                    </p>
+                  ) : statusDisplay.kind === "below_target" ? (
+                    <p className="mt-1 text-[10px] font-semibold text-amber-800">
+                      {statusDisplay.label}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-[10px] font-medium text-[#3F5E4E]">
+                      {statusDisplay.label}
                     </p>
                   )}
                 </li>

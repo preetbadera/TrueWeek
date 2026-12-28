@@ -4,6 +4,11 @@ import {
   formatDuration,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
+import {
+  getActivitySessionDisplayState,
+  getLocalNowInTimezone,
+  isSessionEligibleForCheckin,
+} from "@/lib/planner/session-status";
 import type {
   ActivityCategory,
   FixedCommitment,
@@ -57,6 +62,11 @@ interface WeeklyCalendarProps {
   restDays: number[];
   cutoff?: SchedulingCutoff;
   isGenerating: boolean;
+  checkingInSessionId?: string | null;
+  onCheckinSession?: (
+    sessionId: string,
+    newStatus: "completed" | "missed"
+  ) => void;
   onGenerate: () => void;
   onLoadSample?: () => void;
 }
@@ -68,11 +78,16 @@ export default function WeeklyCalendar({
   restDays,
   cutoff,
   isGenerating,
+  checkingInSessionId = null,
+  onCheckinSession,
   onGenerate,
   onLoadSample,
 }: WeeklyCalendarProps) {
   const restDaySet = new Set(restDays);
-  const todayIso = getLocalTodayIso();
+  const nowInTz = schedule
+    ? getLocalNowInTimezone(schedule.timezone)
+    : null;
+  const todayIso = nowInTz ? nowInTz.date : getLocalTodayIso();
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
   );
@@ -316,18 +331,51 @@ export default function WeeklyCalendar({
                       const catMeta =
                         CATEGORY_META[session.category as ActivityCategory] ??
                         CATEGORY_META.other;
+                      const displayState = nowInTz
+                        ? getActivitySessionDisplayState(session, nowInTz)
+                        : "upcoming";
+                      const canCheckin =
+                        Boolean(onCheckinSession && nowInTz) &&
+                        isSessionEligibleForCheckin(session, nowInTz!);
+                      const isBusy = checkingInSessionId === session.id;
+
+                      const cardTone =
+                        displayState === "completed"
+                          ? "border-emerald-200 bg-emerald-50/75 text-emerald-950"
+                          : displayState === "missed"
+                            ? "border-rose-200 bg-rose-50/75 text-rose-950"
+                            : displayState === "cancelled"
+                              ? "border-stone-200 bg-stone-50 text-stone-600"
+                              : displayState === "needs_checkin"
+                                ? "border-amber-300 bg-amber-50/75 text-amber-950"
+                                : catMeta.cardClass;
 
                       return (
                         <article
                           key={session.id}
-                          className={`rounded-xl border px-2.5 py-2.5 shadow-[0_2px_8px_-6px_rgba(8,45,28,0.18)] ${catMeta.cardClass}`}
+                          className={`rounded-xl border px-2.5 py-2.5 shadow-[0_2px_8px_-6px_rgba(8,45,28,0.18)] ${cardTone}`}
                         >
                           <div className="flex min-w-0 items-start gap-1.5">
                             <span
-                              className={`mt-1 h-2 w-2 shrink-0 rounded-full ${catMeta.dotClass}`}
+                              className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
+                                displayState === "completed"
+                                  ? "bg-emerald-600"
+                                  : displayState === "missed"
+                                    ? "bg-rose-500"
+                                    : displayState === "cancelled"
+                                      ? "bg-stone-400"
+                                      : catMeta.dotClass
+                              }`}
                               aria-hidden="true"
                             />
-                            <p className="min-w-0 break-words text-[11px] font-semibold leading-tight [overflow-wrap:anywhere]">
+                            <p
+                              className={`min-w-0 break-words text-[11px] font-semibold leading-tight [overflow-wrap:anywhere] ${
+                                displayState === "missed" ||
+                                displayState === "cancelled"
+                                  ? "line-through opacity-80"
+                                  : ""
+                              }`}
+                            >
                               {session.title}
                             </p>
                           </div>
@@ -345,7 +393,51 @@ export default function WeeklyCalendar({
                                 {session.plannedUnits === 1 ? "unit" : "units"}
                               </span>
                             )}
+                            {displayState === "completed" && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-900">
+                                Done
+                              </span>
+                            )}
+                            {displayState === "missed" && (
+                              <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-semibold text-rose-900">
+                                Missed
+                              </span>
+                            )}
+                            {displayState === "cancelled" && (
+                              <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[9px] font-semibold text-stone-700">
+                                Skipped
+                              </span>
+                            )}
+                            {displayState === "needs_checkin" && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-900">
+                                Needs check-in
+                              </span>
+                            )}
                           </div>
+                          {canCheckin && (
+                            <div className="mt-2 flex gap-1">
+                              <button
+                                type="button"
+                                disabled={isBusy || checkingInSessionId !== null}
+                                onClick={() =>
+                                  onCheckinSession?.(session.id, "completed")
+                                }
+                                className="flex-1 rounded-lg border border-emerald-300 bg-white px-1.5 py-1 text-[10px] font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                              >
+                                {isBusy ? "..." : "Done"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy || checkingInSessionId !== null}
+                                onClick={() =>
+                                  onCheckinSession?.(session.id, "missed")
+                                }
+                                className="flex-1 rounded-lg border border-rose-200 bg-white px-1.5 py-1 text-[10px] font-semibold text-rose-900 transition-colors hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                              >
+                                {isBusy ? "..." : "Missed"}
+                              </button>
+                            </div>
+                          )}
                         </article>
                       );
                     })

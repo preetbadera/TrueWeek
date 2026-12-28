@@ -232,6 +232,8 @@ export interface GenerateRescueRequest {
   inputs: PlannerInputsPayload;
   event: WeekRescueEvent;
   existingRescueEvents?: WeekRescueEvent[];
+  /** Explicit activity session IDs marked missed for this recovery event. */
+  missedSessionIds?: EntityId[];
   generatedAt?: IsoTimestamp;
 }
 
@@ -281,6 +283,9 @@ export type ApplyRescueResponse =
       schedule: WeeklySchedule;
       history: ScheduleHistoryState;
       rescueEvents: WeekRescueEvent[];
+      /** Updated progress list when missed-session minutes were committed. */
+      progress: ActivityProgress[];
+      progressUpdated: boolean;
       appliedCutoff: SchedulingCutoff;
       previousCutoff: SchedulingCutoff | null;
       entry: ScheduleHistoryEntry;
@@ -325,6 +330,9 @@ export type RestoreScheduleResponse =
       schedule: WeeklySchedule;
       history: ScheduleHistoryState;
       rescueEvents: WeekRescueEvent[];
+      /** Updated progress list when Undo/Re-apply reverted/re-applied missedMinutes. */
+      progress: ActivityProgress[];
+      progressUpdated: boolean;
       nextCutoff: SchedulingCutoff | null;
       cutoffUpdated: boolean;
       updatedRescueEventStatus?: {
@@ -337,6 +345,49 @@ export type RestoreScheduleResponse =
       ok: false;
       reason:
         | "stack_empty"
+        | "validation_failed"
+        | "version_conflict"
+        | "stale_constraints"
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "database_error"
+        | "internal_error";
+      message: string;
+    };
+
+// ---------------------------------------------------------------------------
+// 5. Explicit Activity Session Check-in (Done / Missed)
+// ---------------------------------------------------------------------------
+
+export interface MarkSessionStatusRequest {
+  currentSchedule: WeeklySchedule;
+  history: ScheduleHistoryState | null;
+  inputs: PlannerInputsPayload;
+  sessionId: EntityId;
+  newStatus: "completed" | "missed";
+  /** Client's configured-timezone current local date/time (validated server-side). */
+  now?: {
+    date: IsoDate;
+    minute: number;
+  };
+  updatedAt?: IsoTimestamp;
+}
+
+export type MarkSessionStatusResponse =
+  | {
+      ok: true;
+      schedule: WeeklySchedule;
+      history: ScheduleHistoryState;
+      progress: ActivityProgress[];
+      persistence?: "guest" | "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "not_found"
+        | "invalid_state"
+        | "session_not_ended"
         | "validation_failed"
         | "version_conflict"
         | "stale_constraints"

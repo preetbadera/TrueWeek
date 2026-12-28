@@ -52,9 +52,11 @@ import {
   prepareWorkspaceForCloudImport,
 } from "./import-prepare";
 import { buildImportPreview } from "./import-preview";
+import { getLocalNowInTimezone } from "./session-status";
 import {
   applyRescueService,
   generateRescueService,
+  markSessionStatusService,
   planWeekService,
   redoScheduleService,
   undoScheduleService,
@@ -68,6 +70,8 @@ import type {
   ImportGuestPlanRequest,
   ImportGuestPlanResponse,
   ImportPreviewCloudInfo,
+  MarkSessionStatusRequest,
+  MarkSessionStatusResponse,
   PlannerInputsPayload,
   PlannerWorkspaceState,
   PlanWeekRequest,
@@ -502,6 +506,7 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         inputs: authInputs,
         event: eventWithUuid,
         existingRescueEvents: snapshot.rescueEvents,
+        missedSessionIds: request.missedSessionIds,
         generatedAt: request.generatedAt,
       });
       if (!computed.ok) {
@@ -611,6 +616,14 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         schedule: normalized.schedule,
         history: normalized.history,
         rescueEvents: applied.rescueEvents,
+        ...(applied.progressUpdated
+          ? {
+              progress: applied.progress.map((p) => ({
+                ...p,
+                id: isUuid(p.id) ? p.id : randomUUID(),
+              })),
+            }
+          : {}),
         workspace: {
           cutoff: applied.appliedCutoff,
           preRescueCutoff: nextPreRescueCutoff,
@@ -638,6 +651,8 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         schedule: persisted.data.schedule,
         history: persisted.data.history,
         rescueEvents: persisted.data.rescueEvents,
+        progress: applied.progress,
+        progressUpdated: applied.progressUpdated,
         appliedCutoff: applied.appliedCutoff,
         previousCutoff: applied.previousCutoff,
         entry: savedEntry,
@@ -719,6 +734,14 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         schedule: normalized.schedule,
         history: normalized.history,
         rescueEvents: restored.rescueEvents,
+        ...(restored.progressUpdated
+          ? {
+              progress: restored.progress.map((p) => ({
+                ...p,
+                id: isUuid(p.id) ? p.id : randomUUID(),
+              })),
+            }
+          : {}),
         workspace: {
           cutoff: nextCutoff,
           preRescueCutoff: snapshot.workspace?.preRescueCutoff ?? null,
@@ -741,11 +764,111 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         schedule: persisted.data.schedule,
         history: persisted.data.history,
         rescueEvents: persisted.data.rescueEvents,
+        progress: restored.progress,
+        progressUpdated: restored.progressUpdated,
         nextCutoff: restored.nextCutoff,
         cutoffUpdated: restored.cutoffUpdated,
         ...(restored.updatedRescueEventStatus
           ? { updatedRescueEventStatus: restored.updatedRescueEventStatus }
           : {}),
+        persistence: "cloud",
+      };
+    },
+
+    // -----------------------------------------------------------------------
+    // 4b. markSessionStatus (Explicit Done / Missed Check-in)
+    // -----------------------------------------------------------------------
+    async markSessionStatus(
+      request: MarkSessionStatusRequest
+    ): Promise<MarkSessionStatusResponse> {
+      const auth = await deps.resolveAuth();
+      if (auth.status === "unauthenticated") {
+        const guest = markSessionStatusService(request);
+        return guest.ok ? { ...guest, persistence: "guest" } : guest;
+      }
+      if (auth.status === "unavailable") {
+        return {
+          ok: false,
+          reason: "auth_unavailable",
+          message: auth.message,
+        };
+      }
+
+      const loaded = await loadCloudSnapshotOrError(request.inputs.weekStartDate);
+      if (!loaded.ok) {
+        return loaded;
+      }
+      const { snapshot } = loaded;
+      if (!snapshot.schedule) {
+        return {
+          ok: false,
+          reason: "stale_constraints",
+          message: "Generate a cloud weekly schedule before checking in sessions.",
+        };
+      }
+
+      if (request.currentSchedule?.version !== snapshot.schedule.version) {
+        return {
+          ok: false,
+          reason: "version_conflict",
+          message: `Your view is out of date (local v${request.currentSchedule?.version ?? "none"}, cloud v${snapshot.schedule.version}). Reload before checking in sessions.`,
+        };
+      }
+
+      const authInputs = buildAuthoritativeInputs(snapshot);
+      // Always enforce server clock & server audit timestamp in cloud mode
+      const serverNow = getLocalNowInTimezone(snapshot.availability!.timezone);
+      const serverUpdatedAt = new Date().toISOString();
+      const computed = markSessionStatusService({
+        currentSchedule: snapshot.schedule,
+        history: snapshot.history,
+        inputs: authInputs,
+        sessionId: request.sessionId,
+        newStatus: request.newStatus,
+        now: serverNow,
+        updatedAt: serverUpdatedAt,
+      });
+      if (!computed.ok) {
+        return computed;
+      }
+
+      const normalized = ensureUuidScheduleAndHistory(
+        computed.schedule,
+        computed.history
+      );
+      const progressWithUuids = computed.progress.map((p) => ({
+        ...p,
+        id: isUuid(p.id) ? p.id : randomUUID(),
+      }));
+
+      const persisted = await deps.repository.commitScheduleTransition({
+        weekStartDate: snapshot.weekStartDate,
+        expectedVersion: snapshot.schedule.version,
+        schedule: normalized.schedule,
+        history: normalized.history,
+        progress: progressWithUuids,
+        workspace: {
+          cutoff: snapshot.workspace?.cutoff ?? null,
+          preRescueCutoff: snapshot.workspace?.preRescueCutoff ?? null,
+          temporaryBlockedIntervals:
+            snapshot.workspace?.temporaryBlockedIntervals ?? [],
+          needsRecalculation: false,
+        },
+      });
+
+      if (!persisted.ok) {
+        return {
+          ok: false,
+          reason: mapRepoErrorReason(persisted.error),
+          message: persisted.error.message,
+        };
+      }
+
+      return {
+        ok: true,
+        schedule: persisted.data.schedule,
+        history: persisted.data.history,
+        progress: progressWithUuids,
         persistence: "cloud",
       };
     },

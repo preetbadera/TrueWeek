@@ -12,6 +12,7 @@
  * - Never passes an empty/placeholder `constraintsFingerprint` into history.
  */
 
+import { randomUUID } from "node:crypto";
 import { computeWeekAvailability } from "../scheduler/availability";
 import { scheduleWeek, selectPreservedSessions } from "../scheduler/engine";
 import {
@@ -27,17 +28,28 @@ import {
 } from "../scheduler/history";
 import { generateRescueOptions } from "../scheduler/rescue";
 import type {
+  ActivityProgress,
+  ActivityScheduledSession,
   ScheduleHistoryState,
   SchedulingCutoff,
   TemporaryBlockedInterval,
   WeekRescueEvent,
 } from "../scheduler/types";
 import { validateSchedulerInput } from "../scheduler/validate";
+import {
+  applyMissedMinutesDeltas,
+  applySessionCheckinToProgress,
+  computeNewlyMissedMinutesByActivity,
+  getLocalNowInTimezone,
+  hasSessionEnded,
+} from "./session-status";
 import type {
   ApplyRescueRequest,
   ApplyRescueResponse,
   GenerateRescueRequest,
   GenerateRescueResponse,
+  MarkSessionStatusRequest,
+  MarkSessionStatusResponse,
   PlannerInputsPayload,
   PlanWeekRequest,
   PlanWeekResponse,
@@ -54,6 +66,7 @@ function toFingerprintInput(
   override?: {
     cutoff?: SchedulingCutoff;
     rescueEvents?: WeekRescueEvent[];
+    progress?: ActivityProgress[];
   }
 ): FingerprintInput {
   return {
@@ -61,7 +74,8 @@ function toFingerprintInput(
     availability: payload.availability,
     fixedCommitments: payload.fixedCommitments,
     activities: payload.activities,
-    progress: payload.progress,
+    progress:
+      override && "progress" in override ? override.progress : payload.progress,
     priorProgressTotals: payload.priorProgressTotals,
     cutoff: override && "cutoff" in override ? override.cutoff : payload.cutoff,
     temporaryBlockedIntervals: payload.temporaryBlockedIntervals,
@@ -343,6 +357,7 @@ export function generateRescueService(
       },
       event,
       existingRescueEvents: existingRescueEvents ?? inputs.rescueEvents,
+      missedSessionIds: request.missedSessionIds,
       generatedAt,
     });
 
@@ -448,10 +463,24 @@ export function applyRescueService(
       effectiveMinute: event.effectiveMinute,
     };
 
+    const missedDeltas = computeNewlyMissedMinutesByActivity(
+      currentSchedule,
+      chosenOption.resultingSchedule
+    );
+    const nextProgress = applyMissedMinutesDeltas({
+      progressList: inputs.progress ?? [],
+      deltas: missedDeltas,
+      direction: "add",
+      weekStartDate: inputs.weekStartDate,
+      updatedAt: resolvedAt,
+      createId: () => randomUUID(),
+    });
+
     const beforeInputs = toFingerprintInput(inputs);
     const appliedInputs = toFingerprintInput(inputs, {
       cutoff: appliedCutoff,
       rescueEvents: appliedRescueEvents,
+      progress: nextProgress,
     });
 
     const recorded = recordScheduleChange({
@@ -483,6 +512,8 @@ export function applyRescueService(
       schedule: recorded.schedule,
       history: recorded.history,
       rescueEvents: appliedRescueEvents,
+      progress: nextProgress,
+      progressUpdated: missedDeltas.size > 0,
       appliedCutoff,
       previousCutoff: inputs.cutoff ? { ...inputs.cutoff } : null,
       entry: recorded.entry,
@@ -559,6 +590,15 @@ function applyRestoreService(
       };
     }
 
+    const sourceStack =
+      direction === "undo"
+        ? request.history?.undoStack
+        : request.history?.redoStack;
+    const topEntry =
+      Array.isArray(sourceStack) && sourceStack.length > 0
+        ? sourceStack[sourceStack.length - 1]
+        : undefined;
+
     const restoreFn = direction === "undo" ? undoScheduleChange : redoScheduleChange;
     const result = restoreFn({
       history: request.history,
@@ -570,6 +610,22 @@ function applyRestoreService(
     if (!result.ok) {
       return result;
     }
+
+    const missedDeltas =
+      topEntry?.beforeSnapshot && topEntry?.afterSnapshot
+        ? computeNewlyMissedMinutesByActivity(
+            topEntry.beforeSnapshot,
+            topEntry.afterSnapshot
+          )
+        : new Map<string, number>();
+    const nextProgress = applyMissedMinutesDeltas({
+      progressList: request.inputs.progress ?? [],
+      deltas: missedDeltas,
+      direction: direction === "undo" ? "subtract" : "add",
+      weekStartDate: request.inputs.weekStartDate,
+      updatedAt: new Date().toISOString(),
+      createId: () => randomUUID(),
+    });
 
     const nextRescueEvents = (request.inputs.rescueEvents ?? []).map((evt) =>
       structuredClone(evt)
@@ -606,6 +662,8 @@ function applyRestoreService(
       schedule: result.schedule,
       history: result.history,
       rescueEvents: nextRescueEvents,
+      progress: nextProgress,
+      progressUpdated: missedDeltas.size > 0,
       nextCutoff,
       cutoffUpdated,
       ...(result.updatedRescueEventStatus
@@ -634,4 +692,257 @@ export function redoScheduleService(
   request: RestoreScheduleRequest
 ): RestoreScheduleResponse {
   return applyRestoreService(request, "redo");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Explicit Session Check-in (Done / Missed)
+// ---------------------------------------------------------------------------
+
+/**
+ * Explicitly marks a single ended `scheduled` activity session as
+ * `"completed"` or `"missed"`, updates `ActivityProgress` consistently
+ * without double-counting, advances schedule version, stamps the new canonical
+ * `constraintsFingerprint`, and clears stale Undo snapshots.
+ */
+export function markSessionStatusService(
+  request: MarkSessionStatusRequest
+): MarkSessionStatusResponse {
+  try {
+    if (!isRecord(request) || !isRecord(request.inputs) || !isRecord(request.currentSchedule)) {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: "Invalid session check-in request.",
+      };
+    }
+
+    const { currentSchedule, history, inputs, sessionId, newStatus } = request;
+    if (newStatus !== "completed" && newStatus !== "missed") {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: 'Session check-in status must be "completed" or "missed".',
+      };
+    }
+
+    const currentFpRes = safeComputeConstraintsFingerprint(toFingerprintInput(inputs));
+    if (!currentFpRes.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          currentFpRes.validation.errors,
+          "Current scheduling inputs are invalid."
+        ),
+      };
+    }
+    if (
+      !isValidConstraintsFingerprint(currentSchedule.constraintsFingerprint) ||
+      currentSchedule.constraintsFingerprint !== currentFpRes.fingerprint
+    ) {
+      return {
+        ok: false,
+        reason: "stale_constraints",
+        message:
+          "Your inputs changed since this schedule was generated. Regenerate your week before checking in sessions.",
+      };
+    }
+
+    const targetIdx = currentSchedule.sessions.findIndex((s) => s.id === sessionId);
+    if (targetIdx < 0) {
+      return {
+        ok: false,
+        reason: "not_found",
+        message: "That scheduled session was not found in the current plan.",
+      };
+    }
+
+    const targetSession = currentSchedule.sessions[targetIdx];
+    if (targetSession.sourceType !== "activity" || targetSession.isLocked) {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: "Fixed commitments and protected breaks cannot be checked in.",
+      };
+    }
+
+    if (targetSession.status !== "scheduled") {
+      return {
+        ok: false,
+        reason: "invalid_state",
+        message: `This session is already marked "${targetSession.status}".`,
+      };
+    }
+
+    const effectiveNow =
+      request.now ?? getLocalNowInTimezone(inputs.availability.timezone);
+    if (!hasSessionEnded(targetSession, effectiveNow)) {
+      return {
+        ok: false,
+        reason: "session_not_ended",
+        message: "You can only mark a session Done or Missed after it has ended.",
+      };
+    }
+
+    const activity = inputs.activities.find((a) => a.id === targetSession.sourceId);
+    if (!activity) {
+      return {
+        ok: false,
+        reason: "not_found",
+        message: "The activity for this session could not be found.",
+      };
+    }
+
+    const updatedAt = request.updatedAt ?? new Date().toISOString();
+    const nextProgress = applySessionCheckinToProgress({
+      progressList: inputs.progress ?? [],
+      activity,
+      session: targetSession as ActivityScheduledSession,
+      newStatus,
+      weekStartDate: inputs.weekStartDate,
+      updatedAt,
+      createId: () => randomUUID(),
+    });
+
+    const nextFpRes = safeComputeConstraintsFingerprint(
+      toFingerprintInput(inputs, { progress: nextProgress })
+    );
+    if (!nextFpRes.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          nextFpRes.validation.errors,
+          "Updated progress failed validation."
+        ),
+      };
+    }
+
+    const clonedSchedule = structuredClone(currentSchedule);
+    const updatedSess = clonedSchedule.sessions[targetIdx] as ActivityScheduledSession;
+    updatedSess.status = newStatus;
+
+    // Update this activity's weekly summary without double-counting completedByDate
+    const summaryItem = clonedSchedule.activitySummaries.find(
+      (s) => s.activityId === activity.id
+    );
+    if (summaryItem) {
+      const prevScheduled = summaryItem.scheduledMinutes;
+      const prevShortfall = summaryItem.shortfallMinutes;
+      const prevRequested = prevScheduled + prevShortfall;
+      const nextScheduled = Math.max(0, prevScheduled - updatedSess.durationMinutes);
+      summaryItem.scheduledMinutes = nextScheduled;
+
+      if (newStatus === "completed") {
+        summaryItem.completedMinutes += updatedSess.durationMinutes;
+      }
+
+      if (newStatus === "missed") {
+        // Recompute remaining shortfall directly from pre-check-in requested demand
+        // (scheduled + shortfall) so multi-week total targets, fractional count targets,
+        // and existing shortfalls are never double-counted or overstated.
+        const nextShortfall = Math.max(0, prevRequested - nextScheduled);
+        summaryItem.shortfallMinutes = nextShortfall;
+        summaryItem.hitTarget = nextShortfall === 0;
+        const meetsMinNow =
+          activity.target.mode === "minimum" &&
+          summaryItem.minimumMinutes !== undefined
+            ? nextShortfall <=
+              Math.max(0, summaryItem.targetMinutes - summaryItem.minimumMinutes)
+            : nextShortfall === 0;
+        summaryItem.hitMinimum = summaryItem.hitMinimum && meetsMinNow;
+
+        const shortfallUnits =
+          activity.target.unit === "count"
+            ? Number(
+                (nextShortfall / activity.target.estimatedMinutesPerUnit).toFixed(2)
+              )
+            : undefined;
+        const existingShortfall = clonedSchedule.shortfalls.find(
+          (sf) => sf.activityId === activity.id
+        );
+        if (nextShortfall > 0) {
+          const explanation = `${nextShortfall}m of "${activity.title}" is currently unscheduled after marking a session missed. Open Week Rescue to reschedule it.`;
+          if (existingShortfall) {
+            existingShortfall.requestedMinutes = prevRequested;
+            existingShortfall.scheduledMinutes = nextScheduled;
+            existingShortfall.shortfallMinutes = nextShortfall;
+            if (shortfallUnits !== undefined) {
+              existingShortfall.shortfallUnits = shortfallUnits;
+            } else {
+              delete existingShortfall.shortfallUnits;
+            }
+            existingShortfall.explanation = explanation;
+          } else {
+            clonedSchedule.shortfalls.push({
+              activityId: activity.id,
+              activityTitle: activity.title,
+              targetMode: activity.target.mode,
+              requestedMinutes: prevRequested,
+              scheduledMinutes: nextScheduled,
+              shortfallMinutes: nextShortfall,
+              ...(shortfallUnits !== undefined ? { shortfallUnits } : {}),
+              reason: "insufficient_free_time",
+              explanation,
+            });
+            clonedSchedule.shortfalls.sort((a, b) =>
+              a.activityId < b.activityId ? -1 : a.activityId > b.activityId ? 1 : 0
+            );
+          }
+        } else if (existingShortfall) {
+          clonedSchedule.shortfalls = clonedSchedule.shortfalls.filter(
+            (sf) => sf.activityId !== activity.id
+          );
+        }
+      }
+    }
+
+    if (newStatus === "missed") {
+      clonedSchedule.summary.totalShortfallMinutes =
+        clonedSchedule.activitySummaries.reduce(
+          (sum, s) => sum + s.shortfallMinutes,
+          0
+        );
+      clonedSchedule.summary.isFullyFeasible =
+        clonedSchedule.summary.totalShortfallMinutes === 0;
+    }
+
+    clonedSchedule.summary.scheduledActivityMinutes = clonedSchedule.sessions.reduce(
+      (sum, s) =>
+        s.sourceType === "activity" && s.status === "scheduled"
+          ? sum + s.durationMinutes
+          : sum,
+      0
+    );
+    clonedSchedule.version = currentSchedule.version + 1;
+    clonedSchedule.generatedAt = updatedAt;
+    clonedSchedule.generatedBy = "manual_edit";
+    delete clonedSchedule.restoredFromVersion;
+
+    const stampedSchedule = stampScheduleWithFingerprint(
+      clonedSchedule,
+      nextFpRes.fingerprint
+    );
+
+    const nextHistory =
+      history && history.scheduleId === stampedSchedule.id
+        ? resetHistoryOnConstraintsChange(history)
+        : createHistoryState(stampedSchedule.id);
+
+    return {
+      ok: true,
+      schedule: stampedSchedule,
+      history: nextHistory,
+      progress: nextProgress,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unexpected error while updating session status.",
+    };
+  }
 }

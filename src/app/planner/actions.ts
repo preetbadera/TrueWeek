@@ -27,6 +27,8 @@ import type {
   ImportGuestPlanRequest,
   ImportGuestPlanResponse,
   IsoDate,
+  MarkSessionStatusRequest,
+  MarkSessionStatusResponse,
   PlannerWorkspaceState,
   PlanWeekRequest,
   PlanWeekResponse,
@@ -65,6 +67,12 @@ export async function redoScheduleAction(
   request: RestoreScheduleRequest
 ): Promise<RestoreScheduleResponse> {
   return cloudPlannerService.restoreSchedule(request, "redo");
+}
+
+export async function markSessionStatusAction(
+  request: MarkSessionStatusRequest
+): Promise<MarkSessionStatusResponse> {
+  return cloudPlannerService.markSessionStatus(request);
 }
 
 export async function previewLocalImportAction(
