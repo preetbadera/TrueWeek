@@ -3,21 +3,27 @@
 import { useEffect, useState } from "react";
 import { CheckCircleIcon, LockIcon } from "@/components/Icons";
 import { formatDuration, minutesToTimeLabel } from "@/lib/planner/format";
+import {
+  buildOptionTradeoffIndicators,
+  firstSentence,
+  formatDiffSummary,
+  formatGoalAdjustmentBadge,
+  getDiffCounts,
+  getImpactLabel,
+  getOptionDisplayTitle,
+  getOtherShortfallMinutes,
+  getTotalDeferredMinutes,
+  selectTopThreeOptions,
+  type TradeoffTone,
+} from "@/lib/planner/rescue-display";
 import type {
   DeadlineRiskSummary,
   ValidationIssue,
   WeekRescueEvent,
 } from "@/lib/planner/types";
-import type { RecoveryOption, RecoveryStrategy } from "@/lib/scheduler/types";
+import type { RecoveryCost } from "@/lib/scheduler/types";
 
-const SIMPLE_STRATEGY_TITLE: Record<RecoveryStrategy, string> = {
-  shift_within_week: "Move things around this week",
-  balanced: "Make a few small trims",
-  defer_to_next_week: "Push flexible goals to next week",
-  reduce_to_minimum: "Keep only the essentials",
-  trim_flexible: "Trim flexible goals",
-  accept_shortfall: "Keep the plan and see what’s short",
-};
+export { selectTopThreeOptions };
 
 const OPTION_ACCENT_CLASS: Record<number, string> = {
   0: "bg-[#DCFCE7] text-[#0B3622]",
@@ -25,50 +31,18 @@ const OPTION_ACCENT_CLASS: Record<number, string> = {
   2: "bg-sky-100 text-sky-900",
 };
 
-/**
- * Returns the first concise sentence from an engine-generated option summary.
- * Never invents new claims or trade-offs.
- */
-function firstSentence(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  const match = /^(.+?[.!?])(\s|$)/.exec(trimmed);
-  return match ? match[1].trim() : trimmed;
-}
+const CHIP_TONE_CLASS: Record<TradeoffTone, string> = {
+  positive: "border-[#BBF7D0] bg-[#ECFDF5] text-[#14532D]",
+  neutral: "border-[#DCECE1] bg-[#F6FBF7] text-[#2F4F3E]",
+  amber: "border-amber-200 bg-amber-50 text-amber-950",
+  rose: "border-rose-200 bg-rose-50 text-rose-950",
+};
 
-/**
- * Picks up to 3 distinct actual options returned by `generateRescueAction()`.
- * Always guarantees `recommendedOptionId` is included when present, keeping
- * the engine's deterministic ranking order for the remaining choices.
- */
-export function selectTopThreeOptions(
-  options: RecoveryOption[],
-  recommendedOptionId: string | null
-): RecoveryOption[] {
-  if (options.length <= 3) return options;
-  const recommended = recommendedOptionId
-    ? options.find((o) => o.id === recommendedOptionId)
-    : undefined;
-  const result: RecoveryOption[] = [];
-  if (recommended) result.push(recommended);
-  for (const opt of options) {
-    if (result.length >= 3) break;
-    if (!result.some((existing) => existing.id === opt.id)) {
-      result.push(opt);
-    }
-  }
-  return result;
-}
-
-function getOtherShortfallMinutes(option: RecoveryOption): number {
-  const c = option.recoveryCost;
-  return Math.max(
-    0,
-    c.unresolvedShortfallMinutes -
-      c.minimumTargetShortfallMinutes -
-      c.fixedTargetShortfallMinutes
-  );
-}
+const SEVERITY_BADGE_CLASS: Record<RecoveryCost["severity"], string> = {
+  low: "border-[#BBF7D0] bg-[#ECFDF5] text-[#14532D]",
+  moderate: "border-amber-200 bg-amber-50 text-amber-950",
+  high: "border-rose-200 bg-rose-50 text-rose-950",
+};
 
 interface WeekRescueModalProps {
   event: WeekRescueEvent;
@@ -219,6 +193,12 @@ export default function WeekRescueModal({
                 const isSelected = selectedOptionId === opt.id;
                 const isRecommended = opt.id === recommendedOptionId;
                 const sentence = firstSentence(opt.summary);
+                const title = getOptionDisplayTitle(opt);
+                const optionRisks = deadlinesAtRisk.filter(
+                  (r) => r.optionId === opt.id
+                );
+                const { criticalWarnings, chips } =
+                  buildOptionTradeoffIndicators(opt, optionRisks);
                 const chipClass =
                   OPTION_ACCENT_CLASS[idx] ?? "bg-[#E9F3EC] text-[#0B3622]";
 
@@ -263,13 +243,13 @@ export default function WeekRescueModal({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span
-                          className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold ${chipClass}`}
+                          className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${chipClass}`}
                           aria-hidden="true"
                         >
                           {idx + 1}
                         </span>
                         <span className="text-sm font-semibold text-[#082D1C]">
-                          {SIMPLE_STRATEGY_TITLE[opt.strategy] ?? opt.label}
+                          {title}
                         </span>
                         {isRecommended && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-[#DCFCE7] px-2.5 py-0.5 text-[10px] font-semibold text-[#14532D]">
@@ -281,6 +261,32 @@ export default function WeekRescueModal({
                       <p className="mt-1.5 text-xs leading-5 text-[#3F5E4E] sm:text-[13px]">
                         {sentence}
                       </p>
+
+                      {criticalWarnings.length > 0 && (
+                        <ul className="mt-2.5 space-y-1">
+                          {criticalWarnings.map((warn) => (
+                            <li
+                              key={warn.id}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold leading-snug break-words ${CHIP_TONE_CLASS[warn.tone]}`}
+                            >
+                              {warn.label}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {chips.length > 0 && (
+                        <ul className="mt-2.5 flex flex-wrap gap-1.5">
+                          {chips.map((chip) => (
+                            <li
+                              key={chip.id}
+                              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-tight ${CHIP_TONE_CLASS[chip.tone]}`}
+                            >
+                              {chip.label}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   </button>
                 );
@@ -309,6 +315,17 @@ export default function WeekRescueModal({
                     (r) => r.optionId === opt.id
                   );
                   const otherShortfall = getOtherShortfallMinutes(opt);
+                  const deferredMinutes = getTotalDeferredMinutes(opt);
+                  const remainingFlexAdjusted = Math.max(
+                    0,
+                    opt.recoveryCost.flexibleMinutesTrimmed - deferredMinutes
+                  );
+                  const diffCounts = getDiffCounts(opt.diff);
+                  const impactLabel = getImpactLabel(opt.recoveryCost.severity);
+                  const impactBadgeClass =
+                    SEVERITY_BADGE_CLASS[opt.recoveryCost.severity] ??
+                    SEVERITY_BADGE_CLASS.moderate;
+
                   return (
                     <div
                       key={`detail-${opt.id}`}
@@ -316,17 +333,24 @@ export default function WeekRescueModal({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="font-semibold text-[#082D1C]">
-                          {SIMPLE_STRATEGY_TITLE[opt.strategy] ?? opt.label}
+                          {getOptionDisplayTitle(opt)}
                         </p>
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[#F2F8F3] px-2 py-0.5 font-mono text-[10px] font-medium text-[#3F5E4E]">
-                          <LockIcon className="h-3 w-3 text-[#14532D]" />
-                          {opt.recoveryCost.fixedCommitmentsTouched} fixed moved
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${impactBadgeClass}`}
+                          >
+                            {impactLabel}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[#F2F8F3] px-2 py-0.5 font-mono text-[10px] font-medium text-[#3F5E4E]">
+                            <LockIcon className="h-3 w-3 text-[#14532D]" />
+                            {opt.recoveryCost.fixedCommitmentsTouched} fixed moved
+                          </span>
+                        </div>
                       </div>
 
                       <dl className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
                         <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
-                          <dt className="text-[#567565]">Free time used</dt>
+                          <dt className="text-[#567565]">Open time reduced</dt>
                           <dd className="font-mono font-semibold text-[#082D1C]">
                             {formatDuration(
                               opt.recoveryCost.freeTimeReducedMinutes
@@ -334,10 +358,46 @@ export default function WeekRescueModal({
                           </dd>
                         </div>
                         <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
-                          <dt className="text-[#567565]">Flexible trimmed</dt>
+                          <dt className="text-[#567565]">Impact level</dt>
+                          <dd className="font-semibold text-[#082D1C]">
+                            {impactLabel}
+                          </dd>
+                        </div>
+                        <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
+                          <dt className="text-[#567565]">
+                            {deferredMinutes > 0 && remainingFlexAdjusted === 0
+                              ? "Pushed to next week"
+                              : "Flexible time adjusted"}
+                          </dt>
+                          <dd className="font-mono font-semibold text-[#082D1C]">
+                            {deferredMinutes > 0 && remainingFlexAdjusted === 0
+                              ? formatDuration(deferredMinutes)
+                              : formatDuration(remainingFlexAdjusted)}
+                          </dd>
+                        </div>
+                        {deferredMinutes > 0 && remainingFlexAdjusted > 0 && (
+                          <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
+                            <dt className="text-[#567565]">
+                              Pushed to next week
+                            </dt>
+                            <dd className="font-mono font-semibold text-[#082D1C]">
+                              {formatDuration(deferredMinutes)}
+                            </dd>
+                          </div>
+                        )}
+                        <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
+                          <dt className="text-[#567565]">Late evening added</dt>
                           <dd className="font-mono font-semibold text-[#082D1C]">
                             {formatDuration(
-                              opt.recoveryCost.flexibleMinutesTrimmed
+                              opt.recoveryCost.lateEveningMinutesAdded
+                            )}
+                          </dd>
+                        </div>
+                        <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
+                          <dt className="text-[#567565]">Rest-day time added</dt>
+                          <dd className="font-mono font-semibold text-[#082D1C]">
+                            {formatDuration(
+                              opt.recoveryCost.restDayMinutesAdded
                             )}
                           </dd>
                         </div>
@@ -358,21 +418,24 @@ export default function WeekRescueModal({
                           </dd>
                         </div>
                         <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
-                          <dt className="text-[#567565]">Other shortfall</dt>
+                          <dt className="text-[#567565]">Other unscheduled</dt>
                           <dd className="font-mono font-semibold text-[#082D1C]">
                             {formatDuration(otherShortfall)}
                           </dd>
                         </div>
-                        <div className="rounded-lg bg-[#F6FBF7] px-2.5 py-1.5">
-                          <dt className="text-[#567565]">Cost score</dt>
-                          <dd className="font-mono font-semibold text-[#082D1C]">
-                            {opt.recoveryCost.costScore}
-                          </dd>
-                        </div>
                       </dl>
 
+                      <p className="mt-2 rounded-lg border border-[#DCECE1] bg-[#F6FBF7] px-2.5 py-1.5 text-[11px] text-[#3F5E4E]">
+                        <span className="font-semibold text-[#082D1C]">
+                          Schedule changes:
+                        </span>{" "}
+                        {formatDiffSummary(opt.diff)} (Added: {diffCounts.added}
+                        , Moved: {diffCounts.moved}, Shortened:{" "}
+                        {diffCounts.shortened}, Removed: {diffCounts.removed})
+                      </p>
+
                       {risks.length > 0 && (
-                        <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
+                        <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
                           <strong>Deadlines at risk:</strong>{" "}
                           {risks
                             .map(
@@ -387,14 +450,22 @@ export default function WeekRescueModal({
 
                       {opt.recoveryCost.goalAdjustments.length > 0 && (
                         <ul className="mt-2 space-y-1 text-[11px] text-[#3F5E4E]">
-                          {opt.recoveryCost.goalAdjustments.map((adj) => (
-                            <li key={adj.activityId}>
-                              <span className="font-medium text-[#082D1C]">
-                                {adj.activityTitle}:
-                              </span>{" "}
-                              {adj.explanation}
-                            </li>
-                          ))}
+                          {opt.recoveryCost.goalAdjustments.map((adj) => {
+                            const badge = formatGoalAdjustmentBadge(adj);
+                            return (
+                              <li key={adj.activityId} className="break-words">
+                                <span className="font-medium text-[#082D1C]">
+                                  {adj.activityTitle}
+                                </span>
+                                {badge ? (
+                                  <span className="ml-1.5 inline-flex rounded bg-[#E9F3EC] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#14532D]">
+                                    {badge}
+                                  </span>
+                                ) : null}
+                                <span className="ml-1">{adj.explanation}</span>
+                              </li>
+                            );
+                          })}
                         </ul>
                       )}
                     </div>
