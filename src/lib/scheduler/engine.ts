@@ -337,6 +337,15 @@ function getPlaceableIntervalsOnDay(
   return open;
 }
 
+const ACTIVITY_START_ALIGNMENT_MINUTES = 15;
+
+function roundUpToAlignment(minute: MinuteOfDay): MinuteOfDay {
+  return (
+    Math.ceil(minute / ACTIVITY_START_ALIGNMENT_MINUTES) *
+    ACTIVITY_START_ALIGNMENT_MINUTES
+  );
+}
+
 function findBestPlacementForDemand(params: {
   demand: DemandUnit;
   maxChunkMinutes: number;
@@ -380,7 +389,11 @@ function findBestPlacementForDemand(params: {
     ).length;
 
     for (const slot of openIntervals) {
-      const slotLength = slot.endMinute - slot.startMinute;
+      // Always align newly generated flexible activity starts forward to 15-minute
+      // boundaries without ever pushing past slot.endMinute or violating constraints.
+      const alignedSlotStart = roundUpToAlignment(slot.startMinute);
+      if (alignedSlotStart >= slot.endMinute) continue;
+      const slotLength = slot.endMinute - alignedSlotStart;
       let duration: number;
 
       if (!canSplit) {
@@ -401,10 +414,10 @@ function findBestPlacementForDemand(params: {
       if (duration <= 0) continue;
 
       // Prefer placing within the student's preferred time-of-day window inside a long slot
-      let startMinute = slot.startMinute;
-      if (preferredTimeOfDay === "afternoon" && slot.startMinute < 720 && slot.endMinute >= 720 + duration) {
+      let startMinute = alignedSlotStart;
+      if (preferredTimeOfDay === "afternoon" && alignedSlotStart < 720 && slot.endMinute >= 720 + duration) {
         startMinute = 720;
-      } else if (preferredTimeOfDay === "evening" && slot.startMinute < 1020 && slot.endMinute >= 1020 + duration) {
+      } else if (preferredTimeOfDay === "evening" && alignedSlotStart < 1020 && slot.endMinute >= 1020 + duration) {
         startMinute = 1020;
       }
 
