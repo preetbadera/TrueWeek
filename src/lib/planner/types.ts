@@ -103,6 +103,14 @@ export interface PlanWeekRequest extends PlannerInputsPayload {
   /** Present when recalculating an existing week so versions strictly advance. */
   previousSchedule?: WeeklySchedule | null;
   previousHistory?: ScheduleHistoryState | null;
+  /**
+   * Optional local date/time in `availability.timezone`. When inside the target
+   * week, prevents generating any new sessions in elapsed time.
+   */
+  now?: {
+    date: IsoDate;
+    minute: number;
+  };
   generatedBy?: "initial_plan" | "recalculate";
   generatedAt?: IsoTimestamp;
 }
@@ -206,6 +214,8 @@ export type PlanWeekResponse =
       ok: true;
       schedule: WeeklySchedule;
       history: ScheduleHistoryState;
+      /** Effective cutoff applied to produce this schedule (persisted so fingerprints match). */
+      appliedCutoff?: SchedulingCutoff;
       warnings: ValidationIssue[];
       persistence?: "guest" | "cloud";
     }

@@ -5,7 +5,10 @@ import {
   formatDuration,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
-import { getActivitySummaryStatusDisplay } from "@/lib/planner/session-status";
+import {
+  classifyMissedSessions,
+  getActivitySummaryStatusDisplay,
+} from "@/lib/planner/session-status";
 import type {
   PlannerWorkspaceState,
   ValidationIssue,
@@ -143,6 +146,27 @@ export default function PlanSummaryPanel({
   }
 
   const { activitySummaries, shortfalls } = schedule;
+  const missedRecoveryMap = classifyMissedSessions(
+    schedule,
+    workspace.rescueEvents
+  );
+  const recoveredMinutesByActivity = new Map<string, number>();
+  const unresolvedMinutesByActivity = new Map<string, number>();
+  for (const s of schedule.sessions) {
+    if (s.sourceType !== "activity" || s.status !== "missed") continue;
+    const mState = missedRecoveryMap.get(s.id) ?? "unresolved";
+    if (mState === "unresolved") {
+      unresolvedMinutesByActivity.set(
+        s.sourceId,
+        (unresolvedMinutesByActivity.get(s.sourceId) ?? 0) + s.durationMinutes
+      );
+    } else {
+      recoveredMinutesByActivity.set(
+        s.sourceId,
+        (recoveredMinutesByActivity.get(s.sourceId) ?? 0) + s.durationMinutes
+      );
+    }
+  }
 
   return (
     <div
@@ -185,6 +209,10 @@ export default function PlanSummaryPanel({
                 item,
                 formatDuration
               );
+              const actUnresolvedMissed =
+                unresolvedMinutesByActivity.get(item.activityId) ?? 0;
+              const actRecoveredMissed =
+                recoveredMinutesByActivity.get(item.activityId) ?? 0;
 
               return (
                 <li
@@ -234,6 +262,12 @@ export default function PlanSummaryPanel({
                   ) : (
                     <p className="mt-1 text-[10px] font-medium text-[#3F5E4E]">
                       {statusDisplay.label}
+                      {actRecoveredMissed > 0
+                        ? ` · ${formatDuration(actRecoveredMissed)} rescheduled`
+                        : ""}
+                      {actUnresolvedMissed > 0
+                        ? ` · ${formatDuration(actUnresolvedMissed)} missed`
+                        : ""}
                     </p>
                   )}
                 </li>

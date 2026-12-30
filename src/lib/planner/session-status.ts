@@ -11,6 +11,10 @@
  *   Needs check-in (past unconfirmed), and Missed work.
  */
 
+import {
+  classifyMissedSessions,
+  type MissedSessionRecoveryState,
+} from "../scheduler/missed-recovery";
 import type {
   Activity,
   ActivityProgress,
@@ -22,7 +26,10 @@ import type {
   MinuteOfDay,
   SchedulingCutoff,
   WeeklySchedule,
+  WeekRescueEvent,
 } from "../scheduler/types";
+
+export { classifyMissedSessions, type MissedSessionRecoveryState };
 
 export interface LocalNow {
   date: IsoDate;
@@ -33,6 +40,8 @@ export interface LocalNow {
 export type ActivitySessionDisplayState =
   | "completed"
   | "missed"
+  | "missed_rescheduled"
+  | "missed_recovered"
   | "cancelled"
   | "needs_checkin"
   | "upcoming";
@@ -43,12 +52,141 @@ export interface HonestWeekBreakdown {
   upcomingPlannedMinutes: number;
   needsCheckinMinutes: number;
   needsCheckinCount: number;
+  /** Unresolved missed sessions awaiting recovery (excludes recovered/rescheduled misses). */
   missedMinutes: number;
   missedCount: number;
-  /** Percentage of totalTargetMinutes actually COMPLETED (never from scheduled minutes). */
+  /** Missed sessions that have been rescheduled or completed after recovery (history preserved). */
+  recoveredMissedMinutes: number;
+  recoveredMissedCount: number;
+  completedAfterRecoveryCount: number;
+  /** Percentage of totalTargetMinutes actually COMPLETED (never from scheduled or rescheduled minutes). */
   completedPercent: number;
-  /** True only when zero shortfalls, zero unconfirmed past sessions, and zero missed sessions remain. */
+  /** True only when zero shortfalls, zero unconfirmed past sessions, and zero unresolved missed sessions remain. */
   isAllClear: boolean;
+}
+
+export interface DefaultBlockedWindow {
+  date: IsoDate;
+  startTime: string;
+  endTime: string;
+  endOfDay: boolean;
+}
+
+function addIsoDaysLocal(isoDate: IsoDate, offset: number): IsoDate {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, m - 1, d + offset);
+  dt.setUTCHours(0, 0, 0, 0);
+  return `${String(dt.getUTCFullYear()).padStart(4, "0")}-${String(
+    dt.getUTCMonth() + 1
+  ).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+function formatMinuteInput(minute: number): string {
+  const clamped = Math.max(0, Math.min(1439, Math.floor(minute)));
+  return `${String(Math.floor(clamped / 60)).padStart(2, "0")}:${String(
+    clamped % 60
+  ).padStart(2, "0")}`;
+}
+
+function isCutoffLater(a: SchedulingCutoff, b: SchedulingCutoff): boolean {
+  if (a.effectiveDate !== b.effectiveDate) {
+    return a.effectiveDate > b.effectiveDate;
+  }
+  return a.effectiveMinute > b.effectiveMinute;
+}
+
+/**
+ * Resolves the effective planning cutoff so current-week generation and
+ * regeneration NEVER place new work in elapsed time, while leaving future
+ * weeks (and historical past weeks viewed later) untouched.
+ */
+export function resolveEffectivePlanningCutoff(params: {
+  weekStartDate: IsoDate;
+  existingCutoff?: SchedulingCutoff;
+  now: Pick<LocalNow, "date" | "minute">;
+}): SchedulingCutoff | undefined {
+  const { weekStartDate, existingCutoff, now } = params;
+  const weekEnd = addIsoDaysLocal(weekStartDate, 6);
+
+  // Only clamp to `now` when planning the current week in the user's timezone.
+  if (now.date < weekStartDate || now.date > weekEnd) {
+    return existingCutoff ? { ...existingCutoff } : undefined;
+  }
+
+  const nowCutoff: SchedulingCutoff = {
+    effectiveDate: now.date,
+    effectiveMinute: Math.max(0, Math.min(1439, Math.floor(now.minute))),
+  };
+
+  if (!existingCutoff) return nowCutoff;
+  return isCutoffLater(existingCutoff, nowCutoff)
+    ? { ...existingCutoff }
+    : nowCutoff;
+}
+
+/**
+ * Returns a sensible FUTURE default blocked-time window in the schedule's
+ * timezone (never defaulting to an elapsed slot such as 11 AM–2 PM at 7:30 PM).
+ */
+export function getDefaultBlockedWindow(
+  weekStartDate: IsoDate,
+  now: Pick<LocalNow, "date" | "minute">,
+  defaultDurationMinutes = 120
+): DefaultBlockedWindow {
+  const weekEnd = addIsoDaysLocal(weekStartDate, 6);
+
+  // Future week: start comfortably on Monday morning
+  if (now.date < weekStartDate) {
+    return {
+      date: weekStartDate,
+      startTime: "09:00",
+      endTime: "11:00",
+      endOfDay: false,
+    };
+  }
+
+  // Historical past week viewed later: anchor mid-week
+  if (now.date > weekEnd) {
+    return {
+      date: addIsoDaysLocal(weekStartDate, 2),
+      startTime: "11:00",
+      endTime: "13:00",
+      endOfDay: false,
+    };
+  }
+
+  // Current week: round up to next 30-minute slot strictly after `now.minute`
+  const nextSlot = Math.ceil((Math.max(0, now.minute) + 1) / 30) * 30;
+  if (nextSlot <= 1380) {
+    const endMin = Math.min(1440, nextSlot + defaultDurationMinutes);
+    return {
+      date: now.date,
+      startTime: formatMinuteInput(nextSlot),
+      endTime: endMin >= 1440 ? "23:59" : formatMinuteInput(endMin),
+      endOfDay: endMin >= 1440,
+    };
+  }
+
+  // Late night (after 23:00): roll to next morning if still inside this week
+  const tomorrow = addIsoDaysLocal(now.date, 1);
+  if (tomorrow <= weekEnd) {
+    return {
+      date: tomorrow,
+      startTime: "09:00",
+      endTime: "11:00",
+      endOfDay: false,
+    };
+  }
+
+  // Late night on Sunday (final day of week): remain in the future up to midnight
+  const clampedStart = Math.max(0, Math.min(1439, Math.floor(now.minute)));
+  return {
+    date: now.date,
+    startTime: formatMinuteInput(clampedStart),
+    endTime: "23:59",
+    endOfDay: true,
+  };
 }
 
 /** Returns the current local date & time in the user's configured IANA timezone. */
@@ -111,24 +249,31 @@ export function isSessionEligibleForCheckin(
 /** Returns the display lifecycle state for an activity session. */
 export function getActivitySessionDisplayState(
   session: ActivityScheduledSession,
-  now: Pick<LocalNow, "date" | "minute">
+  now: Pick<LocalNow, "date" | "minute">,
+  missedState?: MissedSessionRecoveryState
 ): ActivitySessionDisplayState {
   if (session.status === "completed") return "completed";
-  if (session.status === "missed") return "missed";
+  if (session.status === "missed") {
+    if (missedState === "completed_after_recovery") return "missed_recovered";
+    if (missedState === "rescheduled") return "missed_rescheduled";
+    return "missed";
+  }
   if (session.status === "cancelled_by_student") return "cancelled";
   return hasSessionEnded(session, now) ? "needs_checkin" : "upcoming";
 }
 
 /**
  * Computes an honest week summary separating:
- * - Completed (confirmed progress only — never scheduled minutes)
+ * - Completed (confirmed progress only — never scheduled or rescheduled minutes)
  * - Upcoming planned (`status === "scheduled"` and not yet ended)
  * - Needs check-in (`status === "scheduled"` and already ended)
- * - Missed (`status === "missed"`)
+ * - Unresolved missed (`status === "missed"` and NOT yet recovered via Week Rescue)
+ * - Recovered missed (missed sessions rescheduled or completed after recovery)
  */
 export function computeHonestWeekBreakdown(
   schedule: WeeklySchedule,
-  now: Pick<LocalNow, "date" | "minute">
+  now: Pick<LocalNow, "date" | "minute">,
+  rescueEvents?: readonly WeekRescueEvent[]
 ): HonestWeekBreakdown {
   const totalTargetMinutes = schedule.activitySummaries.reduce(
     (sum, item) => sum + item.targetMinutes,
@@ -138,18 +283,31 @@ export function computeHonestWeekBreakdown(
     (sum, item) => sum + item.completedMinutes,
     0
   );
+  const missedMap = classifyMissedSessions(schedule, rescueEvents);
 
   let upcomingPlannedMinutes = 0;
   let needsCheckinMinutes = 0;
   let needsCheckinCount = 0;
   let missedMinutes = 0;
   let missedCount = 0;
+  let recoveredMissedMinutes = 0;
+  let recoveredMissedCount = 0;
+  let completedAfterRecoveryCount = 0;
 
   for (const s of schedule.sessions) {
     if (s.sourceType !== "activity") continue;
     if (s.status === "missed") {
-      missedMinutes += s.durationMinutes;
-      missedCount += 1;
+      const mState = missedMap.get(s.id) ?? "unresolved";
+      if (mState === "unresolved") {
+        missedMinutes += s.durationMinutes;
+        missedCount += 1;
+      } else {
+        recoveredMissedMinutes += s.durationMinutes;
+        recoveredMissedCount += 1;
+        if (mState === "completed_after_recovery") {
+          completedAfterRecoveryCount += 1;
+        }
+      }
     } else if (s.status === "scheduled") {
       if (hasSessionEnded(s, now)) {
         needsCheckinMinutes += s.durationMinutes;
@@ -178,12 +336,18 @@ export function computeHonestWeekBreakdown(
     needsCheckinCount,
     missedMinutes,
     missedCount,
+    recoveredMissedMinutes,
+    recoveredMissedCount,
+    completedAfterRecoveryCount,
     completedPercent,
     isAllClear,
   };
 }
 
-/** Lists eligible ended, unconfirmed activity sessions in chronological order. */
+/**
+ * Lists eligible ended, unconfirmed activity sessions in chronological order.
+ * (Strictly `status === "scheduled"` — used for calendar Done/Missed check-in.)
+ */
 export function getEligibleCheckinSessions(
   schedule: WeeklySchedule,
   now: Pick<LocalNow, "date" | "minute">
@@ -200,6 +364,50 @@ export function getEligibleCheckinSessions(
       }
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
+}
+
+export interface RecoverableMissedSessionLists {
+  /** Unresolved directly missed sessions (preselected in Week Rescue picker). */
+  unresolvedMissed: ActivityScheduledSession[];
+  /** Ended unconfirmed scheduled sessions (unchecked by default in Week Rescue picker). */
+  unconfirmedEnded: ActivityScheduledSession[];
+}
+
+/**
+ * Returns the two distinct groups shown inside Week Rescue's
+ * `"I missed a planned session"` picker:
+ * - `unresolvedMissed`: already marked `missed`, not yet recovered/rescheduled
+ * - `unconfirmedEnded`: ended `scheduled` sessions awaiting confirmation
+ *
+ * Already-recovered/rescheduled missed sessions, fixed commitments, breaks,
+ * and completed sessions are strictly excluded.
+ */
+export function getRecoverableMissedSessions(
+  schedule: WeeklySchedule,
+  now: Pick<LocalNow, "date" | "minute">,
+  rescueEvents?: readonly WeekRescueEvent[]
+): RecoverableMissedSessionLists {
+  const missedMap = classifyMissedSessions(schedule, rescueEvents);
+  const byChronology = (a: ActivityScheduledSession, b: ActivityScheduledSession) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (a.timeRange.startMinute !== b.timeRange.startMinute) {
+      return a.timeRange.startMinute - b.timeRange.startMinute;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+
+  const unresolvedMissed = schedule.sessions
+    .filter(
+      (s): s is ActivityScheduledSession =>
+        s.sourceType === "activity" &&
+        !s.isLocked &&
+        s.status === "missed" &&
+        (missedMap.get(s.id) ?? "unresolved") === "unresolved"
+    )
+    .sort(byChronology);
+
+  const unconfirmedEnded = getEligibleCheckinSessions(schedule, now);
+  return { unresolvedMissed, unconfirmedEnded };
 }
 
 function recomputeDerivedProgressTotals(progress: ActivityProgress): ActivityProgress {

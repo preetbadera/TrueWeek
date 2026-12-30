@@ -42,6 +42,7 @@ import {
   computeNewlyMissedMinutesByActivity,
   getLocalNowInTimezone,
   hasSessionEnded,
+  resolveEffectivePlanningCutoff,
 } from "./session-status";
 import type {
   ApplyRescueRequest,
@@ -152,6 +153,16 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       };
     }
 
+    // Resolve effective current-week cutoff when `now` is supplied so new work
+    // is never placed in elapsed time (future weeks remain untouched).
+    const effectiveCutoff = request.now
+      ? resolveEffectivePlanningCutoff({
+          weekStartDate: request.weekStartDate,
+          existingCutoff: request.cutoff,
+          now: request.now,
+        })
+      : request.cutoff;
+
     const inputValidation = validateSchedulerInput({
       weekStartDate: request.weekStartDate,
       availability: request.availability,
@@ -159,7 +170,7 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       activities: request.activities,
       progress: request.progress,
       priorProgressTotals: request.priorProgressTotals,
-      cutoff: request.cutoff,
+      cutoff: effectiveCutoff,
       temporaryBlockedIntervals: request.temporaryBlockedIntervals,
     });
     if (!inputValidation.valid) {
@@ -174,8 +185,10 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       };
     }
 
-    // Validate full fingerprint inputs (including rescueEvents) before scheduling
-    const fpResult = safeComputeConstraintsFingerprint(toFingerprintInput(request));
+    // Validate full fingerprint inputs (including rescueEvents & effectiveCutoff) before scheduling
+    const fpResult = safeComputeConstraintsFingerprint(
+      toFingerprintInput(request, { cutoff: effectiveCutoff })
+    );
     if (!fpResult.ok) {
       return {
         ok: false,
@@ -195,7 +208,7 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       weekStartDate: request.weekStartDate,
       availability: request.availability,
       fixedCommitments: request.fixedCommitments,
-      cutoff: request.cutoff,
+      cutoff: effectiveCutoff,
       temporaryBlockedIntervals: request.temporaryBlockedIntervals,
       rescueEvents: request.rescueEvents,
     });
@@ -228,7 +241,7 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
             activities: request.activities,
             progress: request.progress,
             priorProgressTotals: request.priorProgressTotals,
-            cutoff: request.cutoff,
+            cutoff: effectiveCutoff,
             temporaryBlockedIntervals: mergedTempBlocks,
             preserveUnaffectedFuture: false,
           })
@@ -241,7 +254,7 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       activities: request.activities,
       progress: request.progress,
       priorProgressTotals: request.priorProgressTotals,
-      cutoff: request.cutoff,
+      cutoff: effectiveCutoff,
       temporaryBlockedIntervals: mergedTempBlocks,
       ...(preservedSessions && preservedSessions.length > 0
         ? { preservedSessions }
@@ -280,6 +293,7 @@ export function planWeekService(request: PlanWeekRequest): PlanWeekResponse {
       ok: true,
       schedule: stampedSchedule,
       history,
+      ...(effectiveCutoff ? { appliedCutoff: effectiveCutoff } : {}),
       warnings: planResult.warnings,
     };
   } catch (err) {

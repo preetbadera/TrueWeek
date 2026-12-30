@@ -12,8 +12,9 @@ import {
   timeInputToMinutes,
 } from "@/lib/planner/format";
 import {
-  getEligibleCheckinSessions,
+  getDefaultBlockedWindow,
   getLocalNowInTimezone,
+  getRecoverableMissedSessions,
 } from "@/lib/planner/session-status";
 import type {
   ApplyRescueResponse,
@@ -213,11 +214,27 @@ export default function WeekRescuePanel({
   onApplied,
   onGoToPlan,
 }: WeekRescuePanelProps) {
+  const [initialNow] = useState(() =>
+    getLocalNowInTimezone(workspace.availability.timezone)
+  );
   const [initialCutoff] = useState(() => getDefaultRecoveryCutoff(workspace));
-  const midWeekDate = addIsoDays(workspace.weekStartDate, 2);
+  const [initialBlocked] = useState(() =>
+    getDefaultBlockedWindow(workspace.weekStartDate, initialNow)
+  );
+  const [initialRecoverable] = useState(() =>
+    workspace.schedule
+      ? getRecoverableMissedSessions(
+          workspace.schedule,
+          initialNow,
+          workspace.rescueEvents
+        )
+      : { unresolvedMissed: [], unconfirmedEnded: [] }
+  );
 
-  const [triggerType, setTriggerType] = useState<RescueTriggerType>(
-    "unplanned_commitment"
+  const [triggerType, setTriggerType] = useState<RescueTriggerType>(() =>
+    initialRecoverable.unresolvedMissed.length > 0
+      ? "missed_session"
+      : "unplanned_commitment"
   );
   const [triggerSummary, setTriggerSummary] = useState("");
   const [effectiveDate, setEffectiveDate] = useState<string>(initialCutoff.date);
@@ -226,22 +243,21 @@ export default function WeekRescuePanel({
     initialCutoff.endOfDay
   );
 
-  const [hasBlockedWindow, setHasBlockedWindow] = useState(true);
-  const [blockedDate, setBlockedDate] = useState<string>(
-    initialCutoff.date >= workspace.weekStartDate &&
-      initialCutoff.date <= addIsoDays(workspace.weekStartDate, 6)
-      ? initialCutoff.date
-      : midWeekDate
+  // Blocked time starts UNTICKED by default and uses a future default slot.
+  const [hasBlockedWindow, setHasBlockedWindow] = useState(false);
+  const [blockedDate, setBlockedDate] = useState<string>(initialBlocked.date);
+  const [blockedStart, setBlockedStart] = useState(initialBlocked.startTime);
+  const [blockedEnd, setBlockedEnd] = useState(initialBlocked.endTime);
+  const [blockedEndOfDay, setBlockedEndOfDay] = useState(
+    initialBlocked.endOfDay
   );
-  const [blockedStart, setBlockedStart] = useState("11:00");
-  const [blockedEnd, setBlockedEnd] = useState("14:00");
-  const [blockedEndOfDay, setBlockedEndOfDay] = useState(false);
   const [blockedReason, setBlockedReason] = useState("");
 
   const [affectedActivityIds, setAffectedActivityIds] = useState<string[]>([]);
+  // Preselect only unresolved directly missed sessions (unconfirmed ended remain unchecked).
   const [selectedMissedSessionIds, setSelectedMissedSessionIds] = useState<
     string[]
-  >([]);
+  >(() => initialRecoverable.unresolvedMissed.map((s) => s.id));
   const [showMoreOptions, setShowMoreOptions] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
@@ -260,12 +276,20 @@ export default function WeekRescuePanel({
   const appliedRescues = workspace.rescueEvents.filter(
     (e) => e.status === "applied"
   );
-  const eligibleMissedSessions = workspace.schedule
-    ? getEligibleCheckinSessions(
+  const recoverableMissed = workspace.schedule
+    ? getRecoverableMissedSessions(
         workspace.schedule,
-        getLocalNowInTimezone(workspace.availability.timezone)
+        getLocalNowInTimezone(workspace.availability.timezone),
+        workspace.rescueEvents
       )
-    : [];
+    : { unresolvedMissed: [], unconfirmedEnded: [] };
+  const eligibleMissedSessions = [
+    ...recoverableMissed.unresolvedMissed,
+    ...recoverableMissed.unconfirmedEnded,
+  ];
+  const unresolvedMissedIdSet = new Set(
+    recoverableMissed.unresolvedMissed.map((s) => s.id)
+  );
 
   function toggleMissedSession(id: string) {
     setSelectedMissedSessionIds((prev) =>
@@ -354,6 +378,17 @@ export default function WeekRescuePanel({
       return;
     }
 
+    const selectedActivityIds = new Set(affectedActivityIds);
+    if (triggerType === "missed_session" && workspace.schedule) {
+      const sessMap = new Map(workspace.schedule.sessions.map((s) => [s.id, s]));
+      for (const sid of selectedMissedSessionIds) {
+        const s = sessMap.get(sid);
+        if (s && s.sourceType === "activity") {
+          selectedActivityIds.add(s.sourceId);
+        }
+      }
+    }
+
     const pendingEvent: WeekRescueEvent = {
       id: createId("rsc"),
       weekStartDate: workspace.weekStartDate,
@@ -361,7 +396,7 @@ export default function WeekRescuePanel({
       triggerSummary: summaryTrimmed,
       effectiveDate: effectiveDate.trim(),
       effectiveMinute: effMin,
-      affectedActivityIds: [...affectedActivityIds],
+      affectedActivityIds: [...selectedActivityIds],
       ...(blockedWindow ? { blockedWindow } : {}),
       sourceScheduleVersion: workspace.schedule.version,
       options: [],
@@ -594,9 +629,19 @@ export default function WeekRescuePanel({
                   <select
                     id="rescue-trigger-type"
                     value={triggerType}
-                    onChange={(e) =>
-                      setTriggerType(e.target.value as RescueTriggerType)
-                    }
+                    onChange={(e) => {
+                      const next = e.target.value as RescueTriggerType;
+                      setTriggerType(next);
+                      if (next === "missed_session") {
+                        setSelectedMissedSessionIds((prev) => {
+                          const merged = new Set(prev);
+                          for (const s of recoverableMissed.unresolvedMissed) {
+                            merged.add(s.id);
+                          }
+                          return [...merged];
+                        });
+                      }
+                    }}
                     className="mt-1.5 h-11 w-full rounded-xl border border-[#CFE3D6] bg-[#F6FBF7] px-3 text-sm text-[#082D1C] focus:border-[#14532D] focus:bg-white focus:outline-none"
                   >
                     {TRIGGER_OPTIONS.map((opt) => (
@@ -615,19 +660,22 @@ export default function WeekRescuePanel({
                     Which planned session(s) did you miss?
                   </p>
                   <p className="mt-0.5 text-[11px] text-amber-900">
-                    Pick only the ended sessions you actually missed. Unchecked
+                    Sessions already marked Missed are preselected. Unchecked
                     sessions stay untouched.
                   </p>
                   {eligibleMissedSessions.length === 0 ? (
                     <p className="mt-2 rounded-xl border border-dashed border-amber-300 bg-white px-3 py-2 text-xs text-amber-900">
-                      No ended unconfirmed activity sessions yet in your
-                      configured timezone ({workspace.availability.timezone}).
+                      No missed or ended unconfirmed activity sessions yet in
+                      your configured timezone ({workspace.availability.timezone}).
                       You can still block unavailable time below.
                     </p>
                   ) : (
                     <ul className="mt-2.5 space-y-1.5">
                       {eligibleMissedSessions.map((sess) => {
                         const checked = selectedMissedSessionIds.includes(
+                          sess.id
+                        );
+                        const isDirectMissed = unresolvedMissedIdSet.has(
                           sess.id
                         );
                         return (
@@ -641,6 +689,11 @@ export default function WeekRescuePanel({
                               />
                               <span className="min-w-0 flex-1 font-semibold">
                                 {sess.title}
+                                {isDirectMissed && (
+                                  <span className="ml-2 inline-flex rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-900">
+                                    Marked missed
+                                  </span>
+                                )}
                               </span>
                               <span className="shrink-0 font-mono text-[11px] text-[#3F5E4E]">
                                 {sess.date}{" "}

@@ -57,6 +57,7 @@ import {
   selectPreservedSessions,
   toTargetMinutes,
 } from "./engine";
+import { classifyMissedSessions } from "./missed-recovery";
 import {
   addDaysToIsoDate,
   getDayOfWeek,
@@ -821,8 +822,24 @@ export function generateRescueOptions(
   const { currentSchedule, schedulerInput, event } = input;
   const weekStartDate = schedulerInput.weekStartDate;
 
+  // Identify already-recovered missed sessions via the single shared classifier
+  // so they cannot be offered or recovered twice (including shift-only options).
+  const recoveredMap = classifyMissedSessions(
+    currentSchedule,
+    input.existingRescueEvents,
+    event.id
+  );
+  const alreadyRecoveredMissedIds = new Set<EntityId>();
+  for (const [id, state] of recoveredMap.entries()) {
+    if (state !== "unresolved") {
+      alreadyRecoveredMissedIds.add(id);
+    }
+  }
+
   // Validate optional explicit missedSessionIds (never allow fixed commitments,
-  // breaks, already-completed, already-missed, or unknown IDs).
+  // breaks, completed/cancelled, already-recovered missed, or unknown IDs).
+  // Already-missed UNRECOVERED sessions are explicitly allowed so direct
+  // calendar misses can be recovered via Week Rescue without double-counting.
   const missedIdSet = new Set<EntityId>();
   if (input.missedSessionIds !== undefined) {
     if (!Array.isArray(input.missedSessionIds)) {
@@ -878,6 +895,27 @@ export function generateRescueOptions(
             warnings: validation.warnings,
           },
         };
+      }
+      if (target.status === "missed") {
+        if (alreadyRecoveredMissedIds.has(target.id)) {
+          return {
+            ok: false,
+            validation: {
+              valid: false,
+              errors: [
+                {
+                  severity: "error",
+                  code: "MISSED_SESSION_ALREADY_RECOVERED",
+                  field: "missedSessionIds",
+                  message: `Session "${target.title}" has already been rescheduled and does not need recovery again.`,
+                },
+              ],
+              warnings: validation.warnings,
+            },
+          };
+        }
+        // Unrecovered direct miss: already `status: "missed"`, keep it so rescue reschedules its demand
+        continue;
       }
       if (target.status !== "scheduled") {
         return {

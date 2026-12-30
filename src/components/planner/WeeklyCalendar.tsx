@@ -5,6 +5,7 @@ import {
   minutesToTimeLabel,
 } from "@/lib/planner/format";
 import {
+  classifyMissedSessions,
   getActivitySessionDisplayState,
   getLocalNowInTimezone,
   isSessionEligibleForCheckin,
@@ -15,6 +16,7 @@ import type {
   IsoDate,
   SchedulingCutoff,
   WeeklySchedule,
+  WeekRescueEvent,
 } from "@/lib/scheduler/types";
 
 const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -61,6 +63,7 @@ interface WeeklyCalendarProps {
   fixedCommitments: FixedCommitment[];
   restDays: number[];
   cutoff?: SchedulingCutoff;
+  rescueEvents?: readonly WeekRescueEvent[];
   isGenerating: boolean;
   checkingInSessionId?: string | null;
   onCheckinSession?: (
@@ -77,6 +80,7 @@ export default function WeeklyCalendar({
   fixedCommitments,
   restDays,
   cutoff,
+  rescueEvents = [],
   isGenerating,
   checkingInSessionId = null,
   onCheckinSession,
@@ -88,6 +92,9 @@ export default function WeeklyCalendar({
     ? getLocalNowInTimezone(schedule.timezone)
     : null;
   const todayIso = nowInTz ? nowInTz.date : getLocalTodayIso();
+  const missedRecoveryMap = schedule
+    ? classifyMissedSessions(schedule, rescueEvents)
+    : new Map();
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
   );
@@ -332,7 +339,11 @@ export default function WeeklyCalendar({
                         CATEGORY_META[session.category as ActivityCategory] ??
                         CATEGORY_META.other;
                       const displayState = nowInTz
-                        ? getActivitySessionDisplayState(session, nowInTz)
+                        ? getActivitySessionDisplayState(
+                            session,
+                            nowInTz,
+                            missedRecoveryMap.get(session.id)
+                          )
                         : "upcoming";
                       const canCheckin =
                         Boolean(onCheckinSession && nowInTz) &&
@@ -344,11 +355,15 @@ export default function WeeklyCalendar({
                           ? "border-emerald-200 bg-emerald-50/75 text-emerald-950"
                           : displayState === "missed"
                             ? "border-rose-200 bg-rose-50/75 text-rose-950"
-                            : displayState === "cancelled"
-                              ? "border-stone-200 bg-stone-50 text-stone-600"
-                              : displayState === "needs_checkin"
-                                ? "border-amber-300 bg-amber-50/75 text-amber-950"
-                                : catMeta.cardClass;
+                            : displayState === "missed_rescheduled"
+                              ? "border-slate-200 bg-slate-50/90 text-slate-700"
+                              : displayState === "missed_recovered"
+                                ? "border-emerald-200 bg-emerald-50/50 text-emerald-900"
+                                : displayState === "cancelled"
+                                  ? "border-stone-200 bg-stone-50 text-stone-600"
+                                  : displayState === "needs_checkin"
+                                    ? "border-amber-300 bg-amber-50/75 text-amber-950"
+                                    : catMeta.cardClass;
 
                       return (
                         <article
@@ -358,19 +373,24 @@ export default function WeeklyCalendar({
                           <div className="flex min-w-0 items-start gap-1.5">
                             <span
                               className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
-                                displayState === "completed"
+                                displayState === "completed" ||
+                                displayState === "missed_recovered"
                                   ? "bg-emerald-600"
                                   : displayState === "missed"
                                     ? "bg-rose-500"
-                                    : displayState === "cancelled"
-                                      ? "bg-stone-400"
-                                      : catMeta.dotClass
+                                    : displayState === "missed_rescheduled"
+                                      ? "bg-slate-400"
+                                      : displayState === "cancelled"
+                                        ? "bg-stone-400"
+                                        : catMeta.dotClass
                               }`}
                               aria-hidden="true"
                             />
                             <p
                               className={`min-w-0 break-words text-[11px] font-semibold leading-tight [overflow-wrap:anywhere] ${
                                 displayState === "missed" ||
+                                displayState === "missed_rescheduled" ||
+                                displayState === "missed_recovered" ||
                                 displayState === "cancelled"
                                   ? "line-through opacity-80"
                                   : ""
@@ -401,6 +421,16 @@ export default function WeeklyCalendar({
                             {displayState === "missed" && (
                               <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-semibold text-rose-900">
                                 Missed
+                              </span>
+                            )}
+                            {displayState === "missed_rescheduled" && (
+                              <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-800">
+                                Rescheduled
+                              </span>
+                            )}
+                            {displayState === "missed_recovered" && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-900">
+                                Recovered
                               </span>
                             )}
                             {displayState === "cancelled" && (

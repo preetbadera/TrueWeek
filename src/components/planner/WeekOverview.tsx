@@ -17,6 +17,7 @@ import type {
   ActivityCategory,
   IsoDate,
   WeeklySchedule,
+  WeekRescueEvent,
 } from "@/lib/scheduler/types";
 
 const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -73,6 +74,7 @@ function formatDayShort(isoDate: IsoDate, weekStartDate: IsoDate): string {
 interface WeekOverviewProps {
   weekStartDate: IsoDate;
   schedule: WeeklySchedule;
+  rescueEvents?: readonly WeekRescueEvent[];
   onOpenRescue: () => void;
   onOpenActivities: () => void;
 }
@@ -80,12 +82,13 @@ interface WeekOverviewProps {
 export default function WeekOverview({
   weekStartDate,
   schedule,
+  rescueEvents = [],
   onOpenRescue,
   onOpenActivities,
 }: WeekOverviewProps) {
   const { summary, sessions } = schedule;
   const nowInTz = getLocalNowInTimezone(schedule.timezone);
-  const breakdown = computeHonestWeekBreakdown(schedule, nowInTz);
+  const breakdown = computeHonestWeekBreakdown(schedule, nowInTz, rescueEvents);
 
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
@@ -134,6 +137,9 @@ export default function WeekOverview({
               : ""}
             {breakdown.missedMinutes > 0
               ? ` · ${formatDuration(breakdown.missedMinutes)} missed`
+              : ""}
+            {breakdown.recoveredMissedMinutes > 0
+              ? ` · ${formatDuration(breakdown.recoveredMissedMinutes)} rescheduled`
               : ""}
           </p>
         </div>
@@ -208,7 +214,11 @@ export default function WeekOverview({
               onClick={onOpenRescue}
               className="mt-2 text-left text-[11px] font-semibold text-[#14532D] underline-offset-2 hover:underline cursor-pointer"
             >
-              Need to adjust? Open Week Rescue →
+              {breakdown.recoveredMissedCount > 0
+                ? `${breakdown.recoveredMissedCount} missed ${
+                    breakdown.recoveredMissedCount === 1 ? "session" : "sessions"
+                  } rescheduled · Open Rescue →`
+                : "Need to adjust? Open Week Rescue →"}
             </button>
           ) : summary.totalShortfallMinutes > 0 || breakdown.missedCount > 0 ? (
             <button

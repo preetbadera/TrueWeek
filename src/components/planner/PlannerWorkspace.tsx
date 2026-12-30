@@ -30,7 +30,10 @@ import {
   getCurrentMondayIso,
   minutesToTimeLabel,
 } from "@/lib/planner/format";
-import { getLocalNowInTimezone } from "@/lib/planner/session-status";
+import {
+  getLocalNowInTimezone,
+  resolveEffectivePlanningCutoff,
+} from "@/lib/planner/session-status";
 import {
   loadWorkspaceFromStorage,
   saveWorkspaceToStorage,
@@ -629,6 +632,12 @@ function PlannerWorkspaceLoaded({
     setStatusNotice(null);
 
     try {
+      const nowInTz = getLocalNowInTimezone(workspace.availability.timezone);
+      const effectiveCutoff = resolveEffectivePlanningCutoff({
+        weekStartDate: workspace.weekStartDate,
+        existingCutoff: workspace.cutoff,
+        now: nowInTz,
+      });
       const response = await planWeekAction({
         weekStartDate: workspace.weekStartDate,
         availability: workspace.availability,
@@ -636,11 +645,12 @@ function PlannerWorkspaceLoaded({
         activities: workspace.activities,
         progress: workspace.progress,
         priorProgressTotals: workspace.priorProgressTotals,
-        cutoff: workspace.cutoff,
+        cutoff: effectiveCutoff,
         temporaryBlockedIntervals: workspace.temporaryBlockedIntervals,
         rescueEvents: workspace.rescueEvents,
         previousSchedule: workspace.schedule,
         previousHistory: workspace.history,
+        now: { date: nowInTz.date, minute: nowInTz.minute },
         generatedBy: workspace.schedule ? "recalculate" : "initial_plan",
       });
 
@@ -658,11 +668,13 @@ function PlannerWorkspaceLoaded({
         return;
       }
 
+      const nextCutoff = response.appliedCutoff ?? effectiveCutoff;
       const nextWorkspace: PlannerWorkspaceState = {
         ...workspace,
         schedule: response.schedule,
         history: response.history,
-        preRescueCutoff: workspace.cutoff ?? null,
+        cutoff: nextCutoff,
+        preRescueCutoff: nextCutoff ?? null,
         needsRecalculation: false,
       };
       persistWorkspace(nextWorkspace);
@@ -1094,6 +1106,7 @@ function PlannerWorkspaceLoaded({
                   <WeekOverview
                     weekStartDate={workspace.weekStartDate}
                     schedule={workspace.schedule}
+                    rescueEvents={workspace.rescueEvents}
                     onOpenRescue={() => setActiveTab("rescue")}
                     onOpenActivities={() => setActiveTab("activities")}
                   />
@@ -1107,6 +1120,7 @@ function PlannerWorkspaceLoaded({
                       fixedCommitments={workspace.fixedCommitments}
                       restDays={restDays}
                       cutoff={workspace.cutoff}
+                      rescueEvents={workspace.rescueEvents}
                       isGenerating={isGenerating}
                       checkingInSessionId={checkingInSessionId}
                       onCheckinSession={handleCheckinSession}
@@ -1129,6 +1143,7 @@ function PlannerWorkspaceLoaded({
                         fixedCommitments={workspace.fixedCommitments}
                         restDays={restDays}
                         cutoff={workspace.cutoff}
+                        rescueEvents={workspace.rescueEvents}
                         isGenerating={isGenerating}
                         checkingInSessionId={checkingInSessionId}
                         onCheckinSession={handleCheckinSession}

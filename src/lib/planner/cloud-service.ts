@@ -405,10 +405,14 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
       }
 
       const authInputs = buildAuthoritativeInputs(snapshot);
+      // Enforce server clock in the user's configured timezone so current-week
+      // planning never places new sessions in elapsed time.
+      const serverNow = getLocalNowInTimezone(snapshot.availability!.timezone);
       const computed = planWeekService({
         ...authInputs,
         previousSchedule: cloudSchedule,
         previousHistory: snapshot.history,
+        now: { date: serverNow.date, minute: serverNow.minute },
         generatedBy: cloudSchedule ? "recalculate" : "initial_plan",
         generatedAt: request.generatedAt,
       });
@@ -421,14 +425,16 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         computed.history
       );
 
+      const persistedCutoff =
+        computed.appliedCutoff ?? snapshot.workspace?.cutoff ?? null;
       const persisted = await deps.repository.commitScheduleTransition({
         weekStartDate: snapshot.weekStartDate,
         expectedVersion: cloudVersion,
         schedule: normalized.schedule,
         history: normalized.history,
         workspace: {
-          cutoff: snapshot.workspace?.cutoff ?? null,
-          preRescueCutoff: snapshot.workspace?.cutoff ?? null,
+          cutoff: persistedCutoff,
+          preRescueCutoff: persistedCutoff,
           temporaryBlockedIntervals:
             snapshot.workspace?.temporaryBlockedIntervals ?? [],
           needsRecalculation: false,
@@ -447,6 +453,9 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         ok: true,
         schedule: persisted.data.schedule,
         history: persisted.data.history,
+        ...(computed.appliedCutoff
+          ? { appliedCutoff: computed.appliedCutoff }
+          : {}),
         warnings: computed.warnings,
         persistence: "cloud",
       };

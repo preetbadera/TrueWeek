@@ -6,6 +6,10 @@ import { importGuestPlanAction, planWeekAction } from "@/app/planner/actions";
 import AccountNavControls from "@/components/auth/AccountNavControls";
 import { BrandMark, CalendarIcon, CheckCircleIcon } from "@/components/Icons";
 import type { ServerAuthState } from "@/lib/auth/validation";
+import {
+  getLocalNowInTimezone,
+  resolveEffectivePlanningCutoff,
+} from "@/lib/planner/session-status";
 import type {
   CloudPersistenceStatus,
   PlannerWorkspaceState,
@@ -127,6 +131,12 @@ export default function FirstTimeSetup({
           setNextCloudStatus(readyStatus);
         }
 
+        const cloudNow = getLocalNowInTimezone(baseWorkspace.availability.timezone);
+        const cloudCutoff = resolveEffectivePlanningCutoff({
+          weekStartDate: baseWorkspace.weekStartDate,
+          existingCutoff: baseWorkspace.cutoff,
+          now: cloudNow,
+        });
         const planRes = await planWeekAction({
           weekStartDate: baseWorkspace.weekStartDate,
           availability: baseWorkspace.availability,
@@ -134,10 +144,12 @@ export default function FirstTimeSetup({
           activities: baseWorkspace.activities,
           progress: baseWorkspace.progress,
           priorProgressTotals: baseWorkspace.priorProgressTotals,
+          cutoff: cloudCutoff,
           temporaryBlockedIntervals: baseWorkspace.temporaryBlockedIntervals,
           rescueEvents: baseWorkspace.rescueEvents,
           previousSchedule: null,
           previousHistory: null,
+          now: { date: cloudNow.date, minute: cloudNow.minute },
           generatedBy: "initial_plan",
         });
 
@@ -147,10 +159,13 @@ export default function FirstTimeSetup({
           return;
         }
 
+        const finalCloudCutoff = planRes.appliedCutoff ?? cloudCutoff;
         const completedWorkspace: PlannerWorkspaceState = {
           ...baseWorkspace,
           schedule: planRes.schedule,
           history: planRes.history,
+          cutoff: finalCloudCutoff,
+          preRescueCutoff: finalCloudCutoff ?? null,
           needsRecalculation: false,
         };
         setDraft(completedWorkspace);
@@ -164,6 +179,12 @@ export default function FirstTimeSetup({
       }
 
       // Guest mode: generate deterministically with zero DB access.
+      const guestNow = getLocalNowInTimezone(draft.availability.timezone);
+      const guestCutoff = resolveEffectivePlanningCutoff({
+        weekStartDate: draft.weekStartDate,
+        existingCutoff: draft.cutoff,
+        now: guestNow,
+      });
       const res = await planWeekAction({
         weekStartDate: draft.weekStartDate,
         availability: draft.availability,
@@ -171,10 +192,12 @@ export default function FirstTimeSetup({
         activities: draft.activities,
         progress: draft.progress,
         priorProgressTotals: draft.priorProgressTotals,
+        cutoff: guestCutoff,
         temporaryBlockedIntervals: draft.temporaryBlockedIntervals,
         rescueEvents: draft.rescueEvents,
         previousSchedule: null,
         previousHistory: null,
+        now: { date: guestNow.date, minute: guestNow.minute },
         generatedBy: "initial_plan",
       });
 
@@ -184,10 +207,13 @@ export default function FirstTimeSetup({
         return;
       }
 
+      const finalGuestCutoff = res.appliedCutoff ?? guestCutoff;
       const completedGuestWorkspace: PlannerWorkspaceState = {
         ...draft,
         schedule: res.schedule,
         history: res.history,
+        cutoff: finalGuestCutoff,
+        preRescueCutoff: finalGuestCutoff ?? null,
         needsRecalculation: false,
       };
       setDraft(completedGuestWorkspace);
