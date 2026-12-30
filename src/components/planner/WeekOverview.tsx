@@ -11,6 +11,7 @@ import {
 } from "@/lib/planner/format";
 import {
   computeHonestWeekBreakdown,
+  computeRemainingFreeMinutes,
   getLocalNowInTimezone,
 } from "@/lib/planner/session-status";
 import type {
@@ -89,6 +90,10 @@ export default function WeekOverview({
   const { summary, sessions } = schedule;
   const nowInTz = getLocalNowInTimezone(schedule.timezone);
   const breakdown = computeHonestWeekBreakdown(schedule, nowInTz, rescueEvents);
+  const remainingFreeMinutes = computeRemainingFreeMinutes(
+    schedule.freeSlots,
+    nowInTz
+  );
 
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
@@ -167,7 +172,7 @@ export default function WeekOverview({
             <ClockIcon className="h-3.5 w-3.5 text-[#14532D]" />
           </div>
           <p className="mt-1.5 text-xl font-semibold tracking-tight text-[#082D1C]">
-            {formatDuration(summary.remainingFreeMinutes)}
+            {formatDuration(remainingFreeMinutes)}
           </p>
           <p className="mt-2 text-[11px] text-[#567565]">
             Buffer left after breaks ({formatDuration(summary.protectedBreakMinutes + summary.commitmentBufferMinutes)})

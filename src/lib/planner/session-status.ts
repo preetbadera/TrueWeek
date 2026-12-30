@@ -21,6 +21,7 @@ import type {
   ActivityScheduledSession,
   ActivityWeeklySummary,
   EntityId,
+  FreeSlot,
   IsoDate,
   IsoTimestamp,
   MinuteOfDay,
@@ -218,6 +219,56 @@ export function getLocalNowInTimezone(timezone: string): LocalNow {
     const timeInput = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
     return { date, minute: hour * 60 + min, timeInput };
   }
+}
+
+/**
+ * Returns remaining (non-elapsed) free slots clamped to the current local
+ * date/time in the schedule's configured timezone. Never mutates inputs.
+ *
+ * - Past dates (`slot.date < now.date`): excluded (0 remaining minutes).
+ * - Current date (`slot.date === now.date`): trims elapsed portion before `now.minute`.
+ * - Future dates (`slot.date > now.date`): preserved intact.
+ *
+ * Preserves future weeks intact (all slots > `now.date`) and yields empty
+ * slots / 0 minutes for past weeks (all slots < `now.date`).
+ */
+export function getRemainingFreeSlots(
+  freeSlots: readonly FreeSlot[],
+  now: Pick<LocalNow, "date" | "minute">
+): FreeSlot[] {
+  const clampedNowMinute = Math.max(0, Math.min(1440, Math.floor(now.minute)));
+  const remaining: FreeSlot[] = [];
+
+  for (const slot of freeSlots) {
+    if (slot.date < now.date) continue;
+    if (slot.date > now.date) {
+      remaining.push({ ...slot, timeRange: { ...slot.timeRange } });
+      continue;
+    }
+    if (slot.timeRange.endMinute <= clampedNowMinute) continue;
+    const startMinute = Math.max(slot.timeRange.startMinute, clampedNowMinute);
+    remaining.push({
+      ...slot,
+      timeRange: { startMinute, endMinute: slot.timeRange.endMinute },
+      durationMinutes: slot.timeRange.endMinute - startMinute,
+    });
+  }
+
+  return remaining;
+}
+
+/**
+ * Computes total remaining (non-elapsed) open free minutes from `freeSlots`
+ * relative to `now` in the schedule's configured timezone.
+ */
+export function computeRemainingFreeMinutes(
+  freeSlots: readonly FreeSlot[],
+  now: Pick<LocalNow, "date" | "minute">
+): number {
+  return getRemainingFreeSlots(freeSlots, now).reduce(
+    (total, slot) => total + slot.durationMinutes,
+    0
+  );
 }
 
 /** Returns true strictly after the scheduled session's end time in local timezone. */

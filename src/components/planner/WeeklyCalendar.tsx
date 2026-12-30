@@ -8,6 +8,7 @@ import {
   classifyMissedSessions,
   getActivitySessionDisplayState,
   getLocalNowInTimezone,
+  getRemainingFreeSlots,
   isSessionEligibleForCheckin,
 } from "@/lib/planner/session-status";
 import type {
@@ -95,6 +96,10 @@ export default function WeeklyCalendar({
   const missedRecoveryMap = schedule
     ? classifyMissedSessions(schedule, rescueEvents)
     : new Map();
+  const remainingFreeSlots =
+    schedule && nowInTz
+      ? getRemainingFreeSlots(schedule.freeSlots, nowInTz)
+      : [];
   const weekDates = Array.from({ length: 7 }, (_, i) =>
     addIsoDays(weekStartDate, i)
   );
@@ -214,7 +219,7 @@ export default function WeeklyCalendar({
         <div className="grid min-w-[840px] grid-cols-7 gap-2.5 2xl:min-w-0">
           {weekDates.map((date, dayIndex) => {
             const sessions = schedule.sessions.filter((s) => s.date === date);
-            const freeSlots = schedule.freeSlots.filter((s) => s.date === date);
+            const freeSlots = remainingFreeSlots.filter((s) => s.date === date);
             const totalFree = freeSlots.reduce(
               (acc, slot) => acc + slot.durationMinutes,
               0
@@ -222,9 +227,11 @@ export default function WeeklyCalendar({
             const isRestDay = restDaySet.has(dayIndex);
             const isToday = date === todayIso;
             const isElapsedDay = Boolean(
-              cutoff &&
-                (date < cutoff.effectiveDate ||
-                  (date === cutoff.effectiveDate && cutoff.effectiveMinute >= 1440))
+              date < todayIso ||
+                (cutoff &&
+                  (date < cutoff.effectiveDate ||
+                    (date === cutoff.effectiveDate &&
+                      cutoff.effectiveMinute >= 1440)))
             );
 
             return (
