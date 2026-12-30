@@ -4,20 +4,51 @@
 
 > **Your week just broke. TrueWeek shows you what it will cost to fix it.**
 
-TrueWeek is a realistic weekly planner for college students across **every academic discipline**. Instead of pretending everything fits into an overloaded week, TrueWeek locks non-negotiable classes and shifts, balances coursework and ongoing goals fairly, surfaces honest shortfalls when time runs out, and helps recover calmly through **Week Rescue** — where *cost* means real trade-offs in **time, goals, and commitments** (never money).
+TrueWeek is a realistic weekly planner for college students across **every academic discipline**. When classes, shifts, and unexpected disruptions overload a week, TrueWeek locks non-negotiable commitments, balances coursework and ongoing goals fairly, shows honest shortfalls, and recovers through **Week Rescue** — where *cost* means trade-offs in **time, goals, and commitments** (never money). Try the live preview at **[https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app)**.
+
+---
+
+## How to Use TrueWeek
+
+1. Open the live preview at [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app).
+2. Continue in guest mode (saved in your browser) or create an email/password account for cloud sync.
+3. Set your weekly availability, rest days, breaks, and locked classes or shifts.
+4. Add your coursework, projects, deadlines, and ongoing goals with flexible, minimum, or fixed targets.
+5. Generate your weekly plan (or load the built-in sample week to try it immediately).
+6. Open **Week Rescue** when plans change to compare recovery options and apply one with safe Undo/Re-apply.
+7. Mark ended activity sessions **Done** or **Missed** to keep progress and shortfalls honest.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+  Student["Student (Browser)"] --> UI["Next.js App (Pages & UI)"]
+  UI <-->|"Guest persistence"| Local["Browser localStorage"]
+  UI --> Actions["Server Actions & Dual-Mode Service"]
+  Actions -->|"Plan & Week Rescue"| Engine["Deterministic Scheduler (src/lib/scheduler)"]
+  Actions -->|"Cloud: verify session"| Auth["Amplify Gen 3 Auth (createServerAuth.getUser)"]
+  Actions -->|"Cloud: transactional, user-scoped"| Repo["PostgreSQL Repository (src/lib/db)"]
+  Repo --> DB["PostgreSQL 17 (9 RLS Tables)"]
+```
+
+- **Shared deterministic core:** Normal planning and **Week Rescue** both run through the same pure TypeScript engine (`src/lib/scheduler/*`), invoked server-side via Next.js Server Actions.
+- **Guest path:** Cookie-less guests run statelessly with zero database access and persist state in browser `localStorage` (working even if the auth backend is unavailable).
+- **Cloud path:** Authenticated requests verify the HTTP-only session cookie via Amplify Gen 3 Auth (`createServerAuth().getUser()`), enforce `user_id` scoping and server-clock checks, and commit schedules, progress, rescue events, and history atomically in PostgreSQL 17.
 
 ---
 
 ## Core Features
 
-- **Balanced Weekly Planning** — A deterministic TypeScript scheduling engine ([`src/lib/scheduler/`](src/lib/scheduler/)) allocates time in three passes: fixed commitments and protected breaks first, fixed targets and minimum floors second, and remaining flexible effort third, with round-robin fairness so ongoing goals are not starved by urgent deadlines.
-- **Availability & Fixed Commitments** — Configure daily open hours (Monday–Sunday), preferred rest days, weekly/daily caps, inter-session breaks, and protected breaks. Keep lectures, labs, seminars, exams, work shifts, appointments, and overnight (midnight-split, linked-segment) commitments strictly locked so they are never moved automatically.
-- **Activities, Goals & Progress Tracking** — Manage discipline-neutral activities with minute-based or output-count targets (`fixed`, `minimum`, or `flexible` modes; `daily`, `weekly`, or `total` periods), deadlines, priorities, session preferences, and recorded progress.
-- **Week Rescue** — Describe an unexpected disruption (with an optional blocked time window), and TrueWeek calculates realistic recovery options using the deterministic engine. A centred recovery modal presents up to three plain-English choices (including the engine's `Recommended` option when available) with single-option selection and an optional expandable **See detailed trade-offs** view.
-- **Safe Undo & Re-apply** — Schedule history stores full snapshots with a canonical SHA-256 `constraintsFingerprint` covering every scheduling-relevant input and active blocked window. Schedule version numbers strictly increase (`v1 → v2 → v3 → …`), and stale restorations are rejected rather than overwriting newer commitments, goals, or progress.
-- **Guest Mode & Authenticated Cloud Persistence** — Start immediately in guest mode with browser `localStorage` persistence, or sign up / sign in with email and password for PostgreSQL persistence via HTTP-only server-verified sessions.
-- **Explicit Guest-to-Cloud Import** — Signing in with existing local guest data never auto-imports or overwrites either side. Students review a side-by-side preview and explicitly confirm importing into an empty account or replacing an existing cloud plan (with deterministic per-user UUID mapping in an atomic transaction).
-- **Guided First-Time Setup** — Optional four-step onboarding (Availability, Fixed Commitments, Goals & Activities, Generate First Plan) with a discipline-neutral sample week preset.
+- **Balanced Weekly Planning** — Three deterministic passes lock commitments and breaks first, protect fixed targets and minimum floors second, and distribute remaining flexible effort third with round-robin fairness.
+- **Current-Week Cutoff & 15-Minute Start Alignment** — Current-week planning and regeneration never place new sessions in elapsed time (preserving completed, historical, and unaffected sessions), and newly generated flexible sessions align forward to **15-minute boundaries** (`1:16 PM → 1:30 PM`, `1:37 PM → 1:45 PM`, `2:08 PM → 2:15 PM`) without shifting existing or preserved sessions.
+- **Availability & Locked Commitments** — Configure daily open hours, rest days, weekly/daily caps, and protected breaks. Lectures, labs, seminars, exams, work shifts, appointments, and linked overnight commitments remain strictly locked.
+- **Activities, Goals & Explicit Check-ins** — Minute or output-count targets (`fixed`, `minimum`, `flexible`; `daily`, `weekly`, `total`) with deadlines and preferences. Eligible ended activity sessions show **Done** / **Missed** controls (never on fixed commitments, breaks, or upcoming sessions; server-clock enforced in cloud mode). Progress separates **Completed**, **Upcoming**, **Needs check-in**, **Missed**, **Rescheduled**, and **Recovered** — unfinished work never inflates `Completed %`, and direct **Missed** check-ins update shortfalls immediately.
+- **Week Rescue & Direct Missed Recovery** — Describe a disruption, optionally block a future time window (unticked by default), or recover directly missed sessions (unresolved misses preselected; unconfirmed ended unchecked). The centred modal shows up to three plain-English choices (`Recommended` when available) with expandable detailed trade-offs, exact attribution (`movedSessions` / `addedSessions`), preserved missed history, and duplicate-recovery blocking.
+- **Safe Undo & Re-apply** — Full snapshots carry a canonical SHA-256 `constraintsFingerprint` and monotonically increasing versions (`v1 → v2 → v3 → …`). Undo/Re-apply restores statuses, `missedMinutes`, and recovery state symmetrically while rejecting stale restores.
+- **Guest Mode & Explicit Cloud Import** — Start immediately in guest mode or sign in with email/password. Signing in with existing local data never auto-imports or overwrites; students preview and explicitly confirm importing into an empty account or replacing an existing cloud plan atomically.
+- **Guided First-Time Setup** — Optional four-step onboarding with a discipline-neutral sample week preset.
 
 ---
 
@@ -25,152 +56,67 @@ TrueWeek is a realistic weekly planner for college students across **every acade
 
 Verified from [`package.json`](package.json), [`amplify.jsonc`](amplify.jsonc), and [`next.config.ts`](next.config.ts):
 
-| Layer | Technology |
-|---|---|
-| **Framework & UI** | Next.js `16.5.3` (App Router, Turbopack), React `19.3.1`, TypeScript `^5`, Tailwind CSS `4.3.3` |
-| **Scheduling Engine** | Pure deterministic TypeScript modules (`src/lib/scheduler/`), tested with Node.js built-in test runner |
-| **Hosting & Backend** | AWS Amplify Gen 3 (`@aws-amplifygen3/adapter-nextjs` `^1.1.1`) |
-| **Database** | Managed PostgreSQL 17 via `@aws-amplifygen3/db-js` `^1.0.0` and `pg` `^8.23.1` (9 multi-week-ready tables with Row Level Security) |
-| **Authentication** | AWS Amplify Gen 3 Auth (`emailAndPassword` enabled) via `@aws-amplifygen3/auth-js` `^1.0.0`, HTTP-only cookies verified server-side with `createServerAuth().getUser()` |
-| **Client SDKs** | `@aws-amplifygen3/backend-client-js` `^1.0.0`, `@aws-amplifygen3/postgrest-js` `^1.0.0` |
-| **Linting** | ESLint `^10` with `eslint-config-next` `16.5.3` |
+- **Frontend:** Next.js `16.5.3` (App Router, Turbopack), React `19.3.1`, TypeScript `^5`, Tailwind CSS `4.3.3`, ESLint `^10`
+- **Scheduling Engine:** Pure deterministic TypeScript (`src/lib/scheduler/`), Node.js built-in test runner
+- **Hosting & Backend:** AWS Amplify Gen 3 (`@aws-amplifygen3/adapter-nextjs` `^1.1.1`)
+- **Database & Auth:** Managed PostgreSQL 17 (`@aws-amplifygen3/db-js` `^1.0.0`, `pg` `^8.23.1`, 9 RLS-protected tables) and Amplify Gen 3 Auth (`emailAndPassword`, `@aws-amplifygen3/auth-js` `^1.0.0`)
 
 ---
 
 ## Project Structure
 
 ```text
-├── amplify.jsonc                          # Amplify Gen 3 build, deploy, and auth configuration
+├── amplify.jsonc                          # Amplify Gen 3 build, deploy & auth config
 ├── migrations/
-│   └── 20261228080959_init_trueweek_schema.sql  # 9-table PostgreSQL schema with RLS and grants
-├── docs/
-│   └── architecture/data-model.md         # Approved scheduling engine & Week Rescue data model
-├── scripts/
-│   ├── run-scheduler-tests.mjs            # Zero-dependency runner for scheduler unit & integration tests
-│   └── run-db-tests.mjs                   # Runner for local PostgreSQL repository/CRUD/import tests
+│   └── 20261228080959_init_trueweek_schema.sql  # 9-table PostgreSQL schema with RLS & grants
+├── docs/architecture/data-model.md        # Approved data model, scoring & fingerprint rules
+├── scripts/                               # run-scheduler-tests.mjs, run-db-tests.mjs
 ├── src/
-│   ├── app/                               # Next.js App Router pages (/, /planner, /sign-in, /sign-up, /account, /api/auth/session)
-│   ├── components/                        # Landing page, auth UI, and planner workspace components
+│   ├── app/                               # /, /planner, /sign-in, /sign-up, /account, /api/auth/session
+│   ├── components/                        # Landing page, auth UI & planner workspace
 │   └── lib/
 │       ├── auth/                          # Server session boundary & shared validation
 │       ├── db/                            # @aws-amplifygen3/db-js pool & transactional repository
-│       ├── planner/                       # Formatting helpers, storage, dual-mode cloud service, import logic
-│       └── scheduler/                     # types, validate, availability, engine, rescue, history
-└── tests/
-    ├── scheduler/                         # Deterministic scheduler & history test suites
-    └── db/                                # Local PostgreSQL repository, cloud-service, & import tests
+│       ├── planner/                       # Format, storage, session-status, cloud-service, import logic
+│       └── scheduler/                     # types, validate, availability, engine, rescue, missed-recovery, history
+└── tests/                                 # scheduler/ & db/ test suites
 ```
 
 ---
 
-## Local Setup
+## Local Setup & Testing
 
-### Prerequisites
-
-- **Node.js** (with `npm`)
-- **Docker** (running Linux containers — required for the local Amplify Gen 3 PostgreSQL 17 and Auth stack)
-- **AWS CLI** with the `aws amplifygen3` command available
-
-### 1. Install Dependencies
+**Prerequisites:** Node.js (`npm`), Docker (Linux containers), and AWS CLI with `aws amplifygen3`.
 
 ```bash
-npm install
+npm install                   # Install dependencies (use npm ci for reproducible builds)
+aws amplifygen3 local run     # Start local PostgreSQL 17, auth, migrations & Next.js dev server
+aws amplifygen3 local stop    # Stop local stack while keeping data
 ```
 
-*(For clean reproducible installs matching CI/Amplify builds, use `npm ci`.)*
-
-### 2. Start the Local Backend & Next.js Dev Server
-
-This repository already includes `amplify.jsonc` and `migrations/`, so you do **not** need to re-run `local init`. With Docker running, start the local stack and dev server together:
+Local URLs: App `http://localhost:3000` · Backend `http://localhost:3001` · Mail UI `http://localhost:8025` · DB GUI `http://localhost:54323`. *(Running `npm run dev` alone supports guest mode with `localStorage`; auth and PostgreSQL require `aws amplifygen3 local run`.)*
 
 ```bash
-aws amplifygen3 local run
+npx --no-install tsc --noEmit # TypeScript check
+npm run lint                  # ESLint
+npm run test:scheduler        # Scheduler & history tests (no Docker required)
+npm run test:db               # Local PostgreSQL repository, cloud & import tests (requires local stack)
+npm run build                 # Production build (restart local run afterward if running)
 ```
-
-This starts the local PostgreSQL 17 database, applies `migrations/`, starts the local auth service, injects local backend environment variables into the dev server, and runs Next.js on `http://localhost:3000`.
-
-Verified local service URLs:
-
-| Service | Local URL |
-|---|---|
-| TrueWeek Web App | `http://localhost:3000` |
-| Local Amplify Backend Endpoint | `http://localhost:3001` |
-| Local Mail UI | `http://localhost:8025` |
-| Local Database GUI | `http://localhost:54323` |
-
-To stop the local stack while keeping local data:
-
-```bash
-aws amplifygen3 local stop
-```
-
-*(Note: Running `npm run dev` alone starts only the frontend; cookie-less guest mode still works using browser `localStorage` and stateless server actions even when the backend is unconfigured or unavailable, while authentication and PostgreSQL persistence require `aws amplifygen3 local run`.)*
 
 ---
 
-## Testing & Verification Commands
+## Environment Configuration & Deployment
 
-All commands below match [`package.json`](package.json):
+No custom secrets or `NEXT_PUBLIC_*` variables are required. `AMPLIFY_BACKEND_URL` and `AMPLIFY_BACKEND_PUBLISHABLE_KEY` (plus runtime DB variables `AMPLIFY_BACKEND_BRANCH_ARN`, `AMPLIFY_DATABASE_HOST`, `AMPLIFY_DATABASE_PORT`, `AMPLIFY_DATABASE_NAME`) are injected automatically by `aws amplifygen3 local run` locally and by Amplify Gen 3 in cloud environments. Never commit `.secrets/`, `.env*`, or `amplify.local.json`, and do not set `DATABASE_URL`.
 
-```bash
-# TypeScript type check
-npx --no-install tsc --noEmit
-
-# ESLint
-npm run lint
-
-# Scheduler & history tests (no Docker required)
-npm run test:scheduler
-
-# PostgreSQL repository, dual-mode service, import & CRUD tests (requires local stack running)
-npm run test:db
-
-# Production build
-npm run build
-```
-
-> If `aws amplifygen3 local run` is running when you execute `npm run build`, restart `local run` afterward so the dev server reloads a fresh Next.js build manifest.
-
----
-
-## Environment Configuration
-
-TrueWeek keeps authentication and database access **strictly server-side** and requires **no custom secrets or `NEXT_PUBLIC_*` variables** in the current setup:
-
-- `AMPLIFY_BACKEND_URL` — Backend endpoint URL read server-side by authentication (`src/lib/auth/server.ts`) and local `@aws-amplifygen3/db-js` connections.
-- `AMPLIFY_BACKEND_PUBLISHABLE_KEY` — Publishable API key passed server-side in `apikey` headers to the Amplify Gen 3 auth endpoint.
-
-Both variables are **automatically injected** by `aws amplifygen3 local run` locally and by AWS Amplify Gen 3 during cloud deployments. On deployed environments, `@aws-amplifygen3/db-js` also reads the Amplify-injected runtime connection variables (`AMPLIFY_BACKEND_BRANCH_ARN`, `AMPLIFY_DATABASE_HOST`, `AMPLIFY_DATABASE_PORT`, `AMPLIFY_DATABASE_NAME`) using the environment's scoped IAM role. Never commit `.secrets/`, `.env*`, or `amplify.local.json`, and do not configure a `DATABASE_URL` for application code.
-
----
-
-## AWS Amplify Gen 3 Deployment
-
-- **Region:** `ap-southeast-2`
-- **App name:** `trueweek`
-- **Config:** [`amplify.jsonc`](amplify.jsonc) (`install: "npm ci"`, `build: "npx @aws-amplifygen3/adapter-nextjs"`, `output_directory: ".amplify"`, `backend.auth.emailAndPassword.enabled: true`)
-- **Exclusions:** `.amplifyignore` excludes `/docs/` from deployment uploads; `.gitignore` excludes `node_modules`, `.next/`, `.amplify/`, `.env*`, `.secrets/`, and `amplify.local.json`.
-
-### Preview vs. Production
-
-- **`preview` (default deployment target)** uses its own isolated database and sign-in users (`source-upload` branch).
-  - Current preview URL: `https://preview-4hyk--trueweek.amplify.app`
-- **`production`** is completely separate with its own database and sign-in users. It has **not** been deployed yet and should only be deployed after thorough preview verification and explicit approval.
-
-### Standard Preview Deployment Workflow
+- **Config:** `ap-southeast-2`, app `trueweek`, [`amplify.jsonc`](amplify.jsonc) (`npm ci`, `npx @aws-amplifygen3/adapter-nextjs`, `.amplify`). `.amplifyignore` excludes `/docs/`.
+- **Preview vs. Production:** `preview` (default, `source-upload` branch) is isolated at `https://preview-4hyk--trueweek.amplify.app`. `production` has its own isolated backend and has **not** been deployed yet.
 
 ```bash
-# 1. Verify AWS credentials and app access
 aws amplifygen3 app list --region ap-southeast-2
-
-# 2. Build locally first
 npm run build
-
-# 3. Deploy to preview (default target)
 aws amplifygen3 deploy --region ap-southeast-2
-
-# 4. Check backend status, migrations, and RLS security lint
-aws amplifygen3 app get --app trueweek --region ap-southeast-2 --output json
 aws amplifygen3 migration list --env preview --region ap-southeast-2
 aws amplifygen3 db lint --env preview --region ap-southeast-2
 ```
@@ -179,32 +125,29 @@ aws amplifygen3 db lint --env preview --region ap-southeast-2
 
 ## Known Limitations
 
-Verified from the current implementation and audit:
-
-- **No AI or timetable OCR/PDF import yet** — Commitments, breaks, and activities are entered manually. No Amazon Bedrock integration is wired up.
-- **Single-week UI focus** — The PostgreSQL schema is multi-week-ready (`week_start_date`), while the planner UI currently manages one week at a time.
-- **No custom SMTP / email verification configuration** — Email/password sign-in uses Amplify Gen 3 defaults without a custom email sender configured.
-- **Phone-number authentication not enabled** — `npm audit --omit=dev` currently reports a transitive high-severity `better-auth` advisory (`GHSA-q747-mqgr-4gh7`, no upstream fix yet) via `@aws-amplifygen3/auth-js`. Because phone-number auth is not enabled in TrueWeek, this code path is not active, but the dependency should be updated once an upstream fix ships.
-- **Static CSP uses `'unsafe-inline'`** — Application-level HTTP security headers (`Content-Security-Policy` with `frame-ancestors 'none'` and `upgrade-insecure-requests` on HTTPS deployments, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`) are configured in `next.config.ts` and verified live on preview (`it5pfwrl6a`, with `'unsafe-eval'` and localhost WebSocket origins excluded). Because static `headers()` cannot emit per-request nonces without adding `proxy.ts` and forcing dynamic rendering on `/`, `'unsafe-inline'` remains in `script-src` and `style-src` for Next.js hydration scripts and inline React `style` attributes.
-- **Free-plan idle pause** — Amplify Gen 3 backends on the free plan pause automatically after 7 days of inactivity across all branches (resumable via `aws amplifygen3 backend resume`).
-- **Database tests target local Docker stack** — `npm run test:db` tests against the local Amplify Gen 3 PostgreSQL instance, not the live cloud database.
+- **No AI or timetable OCR/PDF import yet** — Commitments and activities are entered manually; no Amazon Bedrock integration exists.
+- **Single-week UI focus** — The PostgreSQL schema is multi-week-ready (`week_start_date`), while the UI manages one week at a time.
+- **No custom SMTP / email verification sender** — Uses Amplify Gen 3 default email/password settings.
+- **Phone-number auth disabled** — `npm audit --omit=dev` flags a transitive high-severity `better-auth` advisory (`GHSA-q747-mqgr-4gh7`, no upstream fix yet) via `@aws-amplifygen3/auth-js`. Phone auth is not enabled; monitor for an upstream update.
+- **Static CSP uses `'unsafe-inline'`** — `next.config.ts` sets CSP (`frame-ancestors 'none'`, `upgrade-insecure-requests` on HTTPS), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` (verified live on `it5pfwrl6a`, without `'unsafe-eval'` or localhost WebSockets). Static `headers()` cannot issue per-request nonces without forcing dynamic rendering on `/`.
+- **Free-plan idle pause** — Amplify Gen 3 backends pause after 7 days of inactivity (`aws amplifygen3 backend resume`).
+- **Database tests target local Docker stack** — `npm run test:db` runs against local PostgreSQL 17, not the live cloud DB.
+- **Intentional history-safety boundary for direct calendar check-ins** — By design, direct **Done** or **Missed** check-ins clear previous Undo/Re-apply snapshots so an older schedule restoration cannot overwrite newer recorded progress.
 
 ---
 
 ## Project Status
 
-- **Preview environment deployed & live-verified (`it5pfwrl6a`):** The `preview` environment (`ap-southeast-2`, `https://preview-4hyk--trueweek.amplify.app`) is live with its managed PostgreSQL 17 backend ready, `migrations/20261228080959_init_trueweek_schema.sql` applied with zero drift and zero `db lint` findings, HTTP security headers & CSP verified (`0` CSP violations), and end-to-end live workflows verified (landing page, sign-up, polished `/account` page with accurate cloud-sync copy, planner cloud persistence across refresh, Week Rescue modal, Undo/Re-apply, sign-out, and sign-back-in).
-- **Locally verified:** Automated suites pass locally (`npm run test:scheduler`: 39/39; `npm run test:db`: 12/12 against local Docker PostgreSQL; `tsc --noEmit`; `npm run lint`; `npm run build`).
-- **Not yet declared production-ready:** Production has not been deployed. Remaining items (upstream `better-auth` watch for `GHSA-q747-mqgr-4gh7`, optional nonce-based strict CSP, preview web access logging, GitHub repository publication, and hackathon deliverables) remain tracked before any production launch.
+- **Repository:** [https://github.com/preetbadera/TrueWeek](https://github.com/preetbadera/TrueWeek) (`main` synced at `3e3ad474956329ad2198661ef5676e75808e638b`).
+- **Live Preview (`hokmvkziie`, `ap-southeast-2`):** [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app) — backend **`READY`** (`/health` HTTP `200`), `1 applied, 0 pending` migrations, `db lint`: **`0` findings**.
+  - **Verified live on `hokmvkziie` (read-only guest audit):** `/`, `/sign-in`, `/sign-up`, and `/planner` return HTTP `200`; `0` console/hydration/CSP/page errors; mobile `390×844` zero page-level overflow; current-week planning avoids elapsed time; blocked-time checkbox starts unticked with a future default; all 10/10 generated flexible sessions aligned to exact **15-minute boundaries** (for example, during that audit at `1:43 PM` local time, the first generated session started at `1:45 PM`).
+  - **Verified on earlier previews:** Authenticated cloud persistence/account flows and raw HTTP headers (`it5pfwrl6a`); direct `Missed` shortfall tracking, `Done` persistence, and Week Rescue Undo/Re-apply (`jquvd2klkp`). Authenticated cloud UI flows have not yet been re-run live on `hokmvkziie`.
+- **Locally verified (`3e3ad47`):** `tsc --noEmit` (`0` errors) · `npm run lint` (`0` errors, `0` warnings) · `test:scheduler` **75/75** (23 suites) · `test:db` **19/19** (5 suites) · `npm run build` (passed).
+- **Production:** Untouched (no URL, no active deployment, `Deploy on push` disabled). Pending items before any production launch: upstream `better-auth` fix watch, optional nonce-based CSP, preview web access logging, optional authenticated smoke test on `hokmvkziie`, and hackathon submission media.
 
 ---
 
-## Documentation
+## Documentation & License
 
-- [`docs/architecture/data-model.md`](docs/architecture/data-model.md) — Approved scheduling engine data model, balanced allocation algorithm, recovery cost formula, `ConstraintsFingerprint`, and Undo/Re-apply rules.
-
----
-
-## License
-
-This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
+- [`docs/architecture/data-model.md`](docs/architecture/data-model.md) — Approved scheduling engine data model, balanced allocation, recovery cost formula, `ConstraintsFingerprint`, and Undo/Re-apply rules.
+- Licensed under the **MIT License** — see [LICENSE](LICENSE).
