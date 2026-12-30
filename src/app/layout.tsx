@@ -18,7 +18,9 @@ export const metadata: Metadata = {
     "Make room for what matters. A realistic weekly planner with Week Rescue for college students across every academic discipline.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: Readonly<{ children: React.ReactNode }>) {
   return (
     <html
       lang="en"
