@@ -417,7 +417,7 @@ function countFixedCommitmentsTouched(
   return touched;
 }
 
-function measureLateEveningMinutes(
+export function measureLateEveningMinutes(
   sessions: ActivityScheduledSession[],
   lateEveningStartMinute: number
 ): number {
@@ -431,7 +431,7 @@ function measureLateEveningMinutes(
   return total;
 }
 
-function measureRestDayMinutes(
+export function measureRestDayMinutes(
   sessions: ActivityScheduledSession[],
   restDays: ReadonlySet<number>
 ): number {
@@ -461,7 +461,7 @@ function measureRemainingActivityMinutes(
   return total;
 }
 
-function measureRemainingFreeMinutesFromCutoff(
+export function measureRemainingFreeMinutesFromCutoff(
   freeSlots: readonly FreeSlot[],
   effectiveDate: IsoDate,
   effectiveMinute: number
@@ -513,7 +513,7 @@ function measureExtraCompletedFromEffectiveDate(
   return extra;
 }
 
-function computeScheduleDiff(
+export function computeScheduleDiff(
   before: WeeklySchedule,
   after: WeeklySchedule
 ): ScheduleDiff {
