@@ -30,12 +30,21 @@ import { generateRescueOptions } from "../scheduler/rescue";
 import type {
   ActivityProgress,
   ActivityScheduledSession,
+  FixedCommitmentType,
   ScheduleHistoryState,
   SchedulingCutoff,
   TemporaryBlockedInterval,
   WeekRescueEvent,
 } from "../scheduler/types";
-import { validateSchedulerInput } from "../scheduler/validate";
+import {
+  isValidTimeZone,
+  validateSchedulerInput,
+} from "../scheduler/validate";
+import {
+  simulateCommitment,
+  type ProposedCommitment,
+  type SimulationSuccess,
+} from "../scheduler/what-if";
 import {
   applyMissedMinutesDeltas,
   applySessionCheckinToProgress,
@@ -957,6 +966,295 @@ export function markSessionStatusService(
         err instanceof Error
           ? err.message
           : "Unexpected error while updating session status.",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Read-Only "Can I Say Yes?" Simulation
+// ---------------------------------------------------------------------------
+
+export interface SimulateCommitmentServiceInput {
+  baselineSchedule: import("../scheduler/types").WeeklySchedule;
+  inputs: PlannerInputsPayload;
+  proposed: ProposedCommitment;
+  now: {
+    date: import("../scheduler/types").IsoDate;
+    minute: number;
+  };
+  isBaselineStale?: boolean;
+}
+
+export type SimulateCommitmentServiceResult =
+  | {
+      ok: true;
+      simulation: SimulationSuccess;
+    }
+  | {
+      ok: false;
+      reason: "stale_constraints" | "validation_failed" | "internal_error";
+      message: string;
+      validation?: import("../scheduler/types").ValidationResult;
+    };
+
+const VALID_FIXED_COMMITMENT_TYPES = new Set<FixedCommitmentType>([
+  "lecture",
+  "lab",
+  "seminar",
+  "exam",
+  "work_shift",
+  "appointment",
+  "commute",
+  "other",
+]);
+
+type SanitizedProposedResult =
+  | { ok: true; proposed: ProposedCommitment }
+  | { ok: false; message: string; validation: import("../scheduler/types").ValidationResult };
+
+function sanitizeProposedCommitment(raw: unknown): SanitizedProposedResult {
+  if (!isRecord(raw) || !isRecord(raw.timeRange)) {
+    return {
+      ok: false,
+      message: "Proposed commitment must include a valid date and timeRange.",
+      validation: {
+        valid: false,
+        errors: [
+          {
+            severity: "error",
+            code: "INVALID_PROPOSED_COMMITMENT",
+            field: "proposed",
+            message: "Proposed commitment must include a valid date and timeRange.",
+          },
+        ],
+        warnings: [],
+      },
+    };
+  }
+
+  if (raw.title !== undefined && typeof raw.title !== "string") {
+    return {
+      ok: false,
+      message: "proposed.title: Proposed commitment title must be a string.",
+      validation: {
+        valid: false,
+        errors: [
+          {
+            severity: "error",
+            code: "INVALID_TITLE",
+            field: "proposed.title",
+            message: "Proposed commitment title must be a string.",
+          },
+        ],
+        warnings: [],
+      },
+    };
+  }
+
+  if (raw.type !== undefined) {
+    if (
+      typeof raw.type !== "string" ||
+      !VALID_FIXED_COMMITMENT_TYPES.has(raw.type as FixedCommitmentType)
+    ) {
+      return {
+        ok: false,
+        message: `proposed.type: Invalid commitment type "${typeof raw.type === "string" ? raw.type : String(raw.type)}".`,
+        validation: {
+          valid: false,
+          errors: [
+            {
+              severity: "error",
+              code: "INVALID_COMMITMENT_TYPE",
+              field: "proposed.type",
+              message:
+                "Commitment type must be one of: lecture, lab, seminar, exam, work_shift, appointment, commute, other.",
+            },
+          ],
+          warnings: [],
+        },
+      };
+    }
+  }
+
+  const sanitized: ProposedCommitment = {
+    date: raw.date as string,
+    timeRange: {
+      startMinute: raw.timeRange.startMinute as number,
+      endMinute: raw.timeRange.endMinute as number,
+    },
+  };
+  if (raw.title !== undefined) {
+    sanitized.title = raw.title;
+  }
+  if (raw.type !== undefined) {
+    sanitized.type = raw.type as FixedCommitmentType;
+  }
+  if (raw.bufferBeforeMinutes !== undefined) {
+    sanitized.bufferBeforeMinutes = raw.bufferBeforeMinutes as number;
+  }
+  if (raw.bufferAfterMinutes !== undefined) {
+    sanitized.bufferAfterMinutes = raw.bufferAfterMinutes as number;
+  }
+  return { ok: true, proposed: sanitized };
+}
+
+/**
+ * Pure server-side wrapper around `simulateCommitment()`:
+ * - Explicitly validates `inputs.availability.timezone` (never falls back to host clock).
+ * - Computes canonical `expectedFingerprint` server-side via `safeComputeConstraintsFingerprint()`.
+ * - Fails closed on `isBaselineStale`, fingerprint mismatch, or invalid inputs.
+ * - Never mutates inputs, baseline schedule, history, or any external store.
+ * - Returns sanitized error messages without leaking stack traces or internals.
+ */
+export function simulateCommitmentService(
+  request: SimulateCommitmentServiceInput
+): SimulateCommitmentServiceResult {
+  try {
+    if (
+      !isRecord(request) ||
+      !isRecord(request.baselineSchedule) ||
+      !isRecord(request.inputs) ||
+      !isRecord(request.now)
+    ) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: "Simulation request must include baselineSchedule, inputs, proposed, and now.",
+        validation: {
+          valid: false,
+          errors: [
+            {
+              severity: "error",
+              code: "INVALID_INPUT",
+              field: "request",
+              message: "Invalid simulation request payload.",
+            },
+          ],
+          warnings: [],
+        },
+      };
+    }
+
+    const timezone = isRecord(request.inputs.availability)
+      ? request.inputs.availability.timezone
+      : undefined;
+    if (!isValidTimeZone(timezone)) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message:
+          "Your planner timezone setting is missing or invalid. Update availability settings before checking a commitment.",
+        validation: {
+          valid: false,
+          errors: [
+            {
+              severity: "error",
+              code: "INVALID_TIMEZONE",
+              field: "availability.timezone",
+              message: `Invalid or missing IANA timezone "${String(timezone ?? "")}".`,
+            },
+          ],
+          warnings: [],
+        },
+      };
+    }
+
+    if (request.isBaselineStale === true) {
+      return {
+        ok: false,
+        reason: "stale_constraints",
+        message:
+          "Your schedule inputs changed since this plan was generated. Recalculate your week before checking a new commitment.",
+        validation: {
+          valid: false,
+          errors: [
+            {
+              severity: "error",
+              code: "STALE_BASELINE",
+              field: "baselineSchedule",
+              message:
+                "Your baseline schedule is out of date. Regenerate your week before checking a new commitment.",
+            },
+          ],
+          warnings: [],
+        },
+      };
+    }
+
+    const sanitizedProposed = sanitizeProposedCommitment(request.proposed);
+    if (!sanitizedProposed.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: sanitizedProposed.message,
+        validation: sanitizedProposed.validation,
+      };
+    }
+
+    // Compute canonical fingerprint strictly from persisted authoritative inputs
+    // (using persisted cutoff, never advancing cutoff to `now` for fingerprint comparison).
+    const fpResult = safeComputeConstraintsFingerprint(
+      toFingerprintInput(request.inputs)
+    );
+    if (!fpResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        message: formatFirstValidationError(
+          fpResult.validation.errors,
+          "Current scheduling inputs are invalid."
+        ),
+        validation: fpResult.validation,
+      };
+    }
+
+    const result = simulateCommitment({
+      baselineSchedule: request.baselineSchedule,
+      schedulerInput: {
+        weekStartDate: request.inputs.weekStartDate,
+        availability: request.inputs.availability,
+        fixedCommitments: request.inputs.fixedCommitments,
+        activities: request.inputs.activities,
+        progress: request.inputs.progress,
+        priorProgressTotals: request.inputs.priorProgressTotals,
+        cutoff: request.inputs.cutoff,
+        temporaryBlockedIntervals: request.inputs.temporaryBlockedIntervals,
+      },
+      rescueEvents: request.inputs.rescueEvents,
+      proposed: sanitizedProposed.proposed,
+      now: {
+        date: request.now.date,
+        minute: request.now.minute,
+      },
+      expectedFingerprint: fpResult.fingerprint,
+      isBaselineStale: request.isBaselineStale,
+    });
+
+    if (!result.ok) {
+      const firstCode = result.validation.errors[0]?.code;
+      return {
+        ok: false,
+        reason:
+          firstCode === "STALE_BASELINE"
+            ? "stale_constraints"
+            : "validation_failed",
+        message: formatFirstValidationError(
+          result.validation.errors,
+          "Proposed commitment could not be simulated."
+        ),
+        validation: result.validation,
+      };
+    }
+
+    return {
+      ok: true,
+      simulation: result,
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: "internal_error",
+      message: "Unexpected error while simulating this commitment.",
     };
   }
 }

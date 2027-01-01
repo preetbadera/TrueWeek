@@ -45,6 +45,7 @@ import type {
   WeeklySchedule,
   WeekRescueEvent,
 } from "../scheduler/types";
+import { isValidIsoDate, isValidTimeZone } from "../scheduler/validate";
 import {
   mapActivitiesAndProgressIdsForUser,
   mapAvailabilityIdsForUser,
@@ -59,6 +60,7 @@ import {
   markSessionStatusService,
   planWeekService,
   redoScheduleService,
+  simulateCommitmentService,
   undoScheduleService,
 } from "./server-service";
 import type {
@@ -80,6 +82,8 @@ import type {
   RestoreScheduleRequest,
   RestoreScheduleResponse,
   SavePlannerDataResponse,
+  SimulateCommitmentRequest,
+  SimulateCommitmentResponse,
 } from "./types";
 
 const UUID_RE =
@@ -252,6 +256,29 @@ const PENDING_IMPORT_MESSAGE =
 export interface CloudPlannerServiceDeps {
   resolveAuth: () => Promise<ServerAuthState>;
   repository: PlannerRepository;
+  /** Optional injectable server clock for deterministic testing (defaults to `() => new Date()`). */
+  now?: () => Date;
+}
+
+function getLocalNowFromDate(
+  timezone: string,
+  referenceDate: Date
+): { date: IsoDate; minute: number } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(referenceDate);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const rawHour = Number(get("hour"));
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const min = Number(get("minute"));
+  const date = `${get("year")}-${get("month")}-${get("day")}`;
+  return { date, minute: hour * 60 + min };
 }
 
 export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
@@ -1262,6 +1289,177 @@ export function createCloudPlannerService(deps: CloudPlannerServiceDeps) {
         };
       }
       return { ok: true, data: saved.data, needsRecalculation: true };
+    },
+
+    // -----------------------------------------------------------------------
+    // 8. Read-Only "Can I Say Yes?" Simulation (Authenticated Cloud Only)
+    // -----------------------------------------------------------------------
+    async simulateCommitment(
+      request: SimulateCommitmentRequest
+    ): Promise<SimulateCommitmentResponse> {
+      try {
+        const auth = await deps.resolveAuth();
+        if (auth.status === "unauthenticated") {
+          return {
+            ok: false,
+            reason: "unauthenticated",
+            message:
+              "Sign in to check commitments against your saved cloud schedule.",
+          };
+        }
+        if (auth.status === "unavailable") {
+          return {
+            ok: false,
+            reason: "auth_unavailable",
+            message: auth.message,
+          };
+        }
+
+        if (
+          !request ||
+          typeof request !== "object" ||
+          Array.isArray(request) ||
+          !isValidIsoDate(request.weekStartDate)
+        ) {
+          return {
+            ok: false,
+            reason: "validation_failed",
+            message: "A valid weekStartDate (YYYY-MM-DD) is required.",
+            validation: {
+              valid: false,
+              errors: [
+                {
+                  severity: "error",
+                  code: "INVALID_DATE",
+                  field: "weekStartDate",
+                  message: "A valid weekStartDate (YYYY-MM-DD) is required.",
+                },
+              ],
+              warnings: [],
+            },
+          };
+        }
+
+        if (
+          request.expectedVersion !== undefined &&
+          (!Number.isInteger(request.expectedVersion) ||
+            request.expectedVersion < 1)
+        ) {
+          return {
+            ok: false,
+            reason: "validation_failed",
+            message: "expectedVersion must be a positive integer when provided.",
+            validation: {
+              valid: false,
+              errors: [
+                {
+                  severity: "error",
+                  code: "INVALID_VERSION",
+                  field: "expectedVersion",
+                  message: "expectedVersion must be a positive integer.",
+                },
+              ],
+              warnings: [],
+            },
+          };
+        }
+
+        const loaded = await loadCloudSnapshotOrError(request.weekStartDate);
+        if (!loaded.ok) {
+          return loaded;
+        }
+        const { snapshot } = loaded;
+
+        if (!snapshot.schedule) {
+          return {
+            ok: false,
+            reason: "stale_constraints",
+            message:
+              "Generate a cloud weekly schedule first before checking a new commitment.",
+          };
+        }
+
+        if (snapshot.schedule.weekStartDate !== snapshot.weekStartDate) {
+          return {
+            ok: false,
+            reason: "stale_constraints",
+            message:
+              "Your saved schedule does not match the requested week. Recalculate your week first.",
+          };
+        }
+
+        if (
+          request.expectedVersion !== undefined &&
+          request.expectedVersion !== snapshot.schedule.version
+        ) {
+          return {
+            ok: false,
+            reason: "version_conflict",
+            message: `Your view is out of date (local v${request.expectedVersion}, cloud v${snapshot.schedule.version}). Reload before checking a new commitment.`,
+          };
+        }
+
+        if (snapshot.workspace?.needsRecalculation === true) {
+          return {
+            ok: false,
+            reason: "stale_constraints",
+            message:
+              "Your schedule inputs changed since this plan was generated. Recalculate your week before checking a new commitment.",
+          };
+        }
+
+        const timezone = snapshot.availability!.timezone;
+        if (!isValidTimeZone(timezone)) {
+          return {
+            ok: false,
+            reason: "validation_failed",
+            message:
+              "Your planner timezone setting is missing or invalid. Update availability settings before checking a commitment.",
+            validation: {
+              valid: false,
+              errors: [
+                {
+                  severity: "error",
+                  code: "INVALID_TIMEZONE",
+                  field: "availability.timezone",
+                  message: `Invalid or missing IANA timezone "${String(timezone ?? "")}".`,
+                },
+              ],
+              warnings: [],
+            },
+          };
+        }
+
+        const evaluatedDate = (deps.now ?? (() => new Date()))();
+        const serverNow = getLocalNowFromDate(timezone, evaluatedDate);
+        const authInputs = buildAuthoritativeInputs(snapshot);
+
+        const simulated = simulateCommitmentService({
+          baselineSchedule: snapshot.schedule,
+          inputs: authInputs,
+          proposed: request.proposed,
+          now: serverNow,
+          isBaselineStale: false,
+        });
+
+        if (!simulated.ok) {
+          return simulated;
+        }
+
+        return {
+          ok: true,
+          simulation: simulated.simulation,
+          baselineVersion: snapshot.schedule.version,
+          evaluatedAt: evaluatedDate.toISOString(),
+          persistence: "cloud",
+        };
+      } catch {
+        return {
+          ok: false,
+          reason: "internal_error",
+          message: "Unexpected error while simulating this commitment.",
+        };
+      }
     },
   };
 }

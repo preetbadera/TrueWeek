@@ -25,6 +25,10 @@ import type {
   WeeklySchedule,
   WeekRescueEvent,
 } from "../scheduler/types";
+import type {
+  ProposedCommitment,
+  SimulationSuccess,
+} from "../scheduler/what-if";
 
 export type {
   Activity,
@@ -407,4 +411,40 @@ export type MarkSessionStatusResponse =
         | "database_error"
         | "internal_error";
       message: string;
+    };
+
+// ---------------------------------------------------------------------------
+// 6. Pure Server-Backed "Can I Say Yes?" Simulation (Read-Only)
+// ---------------------------------------------------------------------------
+
+export interface SimulateCommitmentRequest {
+  /** Monday of the active week (YYYY-MM-DD). */
+  weekStartDate: IsoDate;
+  /** Hypothetical same-day commitment (server strips any unknown fields). */
+  proposed: ProposedCommitment;
+  /** Optional optimistic check against the baseline schedule version shown in UI. */
+  expectedVersion?: number;
+}
+
+export type SimulateCommitmentResponse =
+  | {
+      ok: true;
+      simulation: SimulationSuccess;
+      baselineVersion: number;
+      evaluatedAt: IsoTimestamp;
+      persistence: "cloud";
+    }
+  | {
+      ok: false;
+      reason:
+        | "unauthenticated"
+        | "auth_unavailable"
+        | "cloud_import_pending"
+        | "stale_constraints"
+        | "version_conflict"
+        | "validation_failed"
+        | "database_error"
+        | "internal_error";
+      message: string;
+      validation?: ValidationResult;
     };

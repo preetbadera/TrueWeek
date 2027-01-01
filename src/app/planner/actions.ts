@@ -37,6 +37,8 @@ import type {
   RestoreScheduleRequest,
   RestoreScheduleResponse,
   SavePlannerDataResponse,
+  SimulateCommitmentRequest,
+  SimulateCommitmentResponse,
 } from "@/lib/planner/types";
 
 export async function planWeekAction(
@@ -125,4 +127,10 @@ export async function saveActivitiesAction(input: {
     input.progress,
     input.priorProgressTotals
   );
+}
+
+export async function simulateCommitmentAction(
+  request: SimulateCommitmentRequest
+): Promise<SimulateCommitmentResponse> {
+  return cloudPlannerService.simulateCommitment(request);
 }
