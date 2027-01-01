@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import {
   markSessionStatusAction,
   planWeekAction,
@@ -9,6 +9,7 @@ import {
   saveActivitiesAction,
   saveAvailabilityAction,
   saveFixedCommitmentsAction,
+  simulateCommitmentAction,
   undoScheduleAction,
 } from "@/app/planner/actions";
 import AccountNavControls from "@/components/auth/AccountNavControls";
@@ -45,6 +46,11 @@ import type {
   PlannerWorkspaceState,
   ValidationIssue,
 } from "@/lib/planner/types";
+import {
+  simulateCommitment,
+  type ProposedCommitment,
+  type SimulationSuccess,
+} from "@/lib/scheduler/what-if";
 import ActivityManager from "./ActivityManager";
 import AvailabilityEditor from "./AvailabilityEditor";
 import FirstTimeSetup from "./FirstTimeSetup";
@@ -54,6 +60,7 @@ import ScheduleHistoryControls from "./ScheduleHistoryControls";
 import WeeklyCalendar from "./WeeklyCalendar";
 import WeekOverview, { formatWeekRange } from "./WeekOverview";
 import WeekRescuePanel from "./WeekRescuePanel";
+import WhatIfModal from "./WhatIfModal";
 
 type PlannerTab =
   | "plan"
@@ -180,6 +187,20 @@ function PlannerWorkspaceLoaded({
       initialCloudWorkspace !== null
   );
   const [conflictDismissed, setConflictDismissed] = useState(false);
+  const [isWhatIfOpen, setIsWhatIfOpen] = useState(false);
+  const [isCheckingWhatIf, setIsCheckingWhatIf] = useState(false);
+  const [whatIfState, setWhatIfState] = useState<{
+    key: string;
+    result: SimulationSuccess | null;
+    errorMessage: string | null;
+    validationErrors: ValidationIssue[];
+  }>({
+    key: "",
+    result: null,
+    errorMessage: null,
+    validationErrors: [],
+  });
+  const whatIfRequestSeqRef = useRef(0);
 
   const isCloudReady =
     cloudStatus.mode === "authenticated_ready" && hasLoadedCloudWorkspace;
@@ -703,6 +724,129 @@ function PlannerWorkspaceLoaded({
     }
   }
 
+  const whatIfVersionKey = `${workspace.schedule?.version ?? "none"}:${
+    workspace.needsRecalculation ? "stale" : "fresh"
+  }`;
+
+  function handleClearWhatIfResult() {
+    setWhatIfState({
+      key: whatIfVersionKey,
+      result: null,
+      errorMessage: null,
+      validationErrors: [],
+    });
+  }
+
+  function handleOpenWhatIf() {
+    if (!workspace.schedule || (!isGuestMode && !isCloudReady)) return;
+    whatIfRequestSeqRef.current += 1;
+    setIsCheckingWhatIf(false);
+    handleClearWhatIfResult();
+    setIsWhatIfOpen(true);
+  }
+
+  function handleCloseWhatIf() {
+    if (isCheckingWhatIf) return;
+    whatIfRequestSeqRef.current += 1;
+    setIsWhatIfOpen(false);
+    handleClearWhatIfResult();
+  }
+
+  async function handleCheckWhatIf(proposed: ProposedCommitment) {
+    if (isCheckingWhatIf || !workspace.schedule) return;
+    if (!isGuestMode && !isCloudReady) return;
+
+    const reqId = whatIfRequestSeqRef.current + 1;
+    whatIfRequestSeqRef.current = reqId;
+    const reqKey = whatIfVersionKey;
+
+    setIsCheckingWhatIf(true);
+    setWhatIfState({
+      key: reqKey,
+      result: null,
+      errorMessage: null,
+      validationErrors: [],
+    });
+
+    try {
+      if (isCloudReady) {
+        const response = await simulateCommitmentAction({
+          weekStartDate: workspace.weekStartDate,
+          proposed,
+          expectedVersion: workspace.schedule.version,
+        });
+        if (whatIfRequestSeqRef.current !== reqId) return;
+        if (!response.ok) {
+          setWhatIfState({
+            key: reqKey,
+            result: null,
+            errorMessage: response.message,
+            validationErrors: response.validation?.errors ?? [],
+          });
+          return;
+        }
+        setWhatIfState({
+          key: reqKey,
+          result: response.simulation,
+          errorMessage: null,
+          validationErrors: [],
+        });
+        return;
+      }
+
+      // Guest mode: pure browser-safe simulation with zero DB/network/storage writes.
+      const nowInTz = getLocalNowInTimezone(workspace.availability.timezone);
+      const guestResult = simulateCommitment({
+        baselineSchedule: workspace.schedule,
+        schedulerInput: {
+          weekStartDate: workspace.weekStartDate,
+          availability: workspace.availability,
+          fixedCommitments: workspace.fixedCommitments,
+          activities: workspace.activities,
+          progress: workspace.progress,
+          priorProgressTotals: workspace.priorProgressTotals,
+          cutoff: workspace.cutoff,
+          temporaryBlockedIntervals: workspace.temporaryBlockedIntervals,
+        },
+        rescueEvents: workspace.rescueEvents,
+        proposed,
+        now: { date: nowInTz.date, minute: nowInTz.minute },
+        isBaselineStale: workspace.needsRecalculation,
+      });
+      if (whatIfRequestSeqRef.current !== reqId) return;
+      if (!guestResult.ok) {
+        setWhatIfState({
+          key: reqKey,
+          result: null,
+          errorMessage:
+            guestResult.validation.errors[0]?.message ??
+            "This time couldn't be checked. Review the details and try again.",
+          validationErrors: guestResult.validation.errors,
+        });
+        return;
+      }
+      setWhatIfState({
+        key: reqKey,
+        result: guestResult,
+        errorMessage: null,
+        validationErrors: [],
+      });
+    } catch {
+      if (whatIfRequestSeqRef.current !== reqId) return;
+      setWhatIfState({
+        key: reqKey,
+        result: null,
+        errorMessage:
+          "Unable to check this time right now. Please try again.",
+        validationErrors: [],
+      });
+    } finally {
+      if (whatIfRequestSeqRef.current === reqId) {
+        setIsCheckingWhatIf(false);
+      }
+    }
+  }
+
   const logicalCommitmentCount = new Set(
     workspace.fixedCommitments.map((c) =>
       c.overnightLink ? `overnight:${c.overnightLink.linkedOccurrenceId}` : c.id
@@ -1084,6 +1228,11 @@ function PlannerWorkspaceLoaded({
                   isRestoring={isRestoring}
                   onUndo={() => handleRestore("undo")}
                   onRedo={() => handleRestore("redo")}
+                  onOpenWhatIf={
+                    workspace.schedule && (isGuestMode || isCloudReady)
+                      ? handleOpenWhatIf
+                      : undefined
+                  }
                 />
 
                 {appliedRescueEvents.length > 0 && workspace.schedule && (
@@ -1218,6 +1367,33 @@ function PlannerWorkspaceLoaded({
             )}
         </div>
       </main>
+
+      {isWhatIfOpen &&
+        workspace.schedule &&
+        (isGuestMode || isCloudReady) && (
+          <WhatIfModal
+            weekStartDate={workspace.weekStartDate}
+            timezone={workspace.availability.timezone}
+            needsRecalculation={workspace.needsRecalculation}
+            isChecking={isCheckingWhatIf}
+            result={
+              whatIfState.key === whatIfVersionKey ? whatIfState.result : null
+            }
+            errorMessage={
+              whatIfState.key === whatIfVersionKey
+                ? whatIfState.errorMessage
+                : null
+            }
+            validationErrors={
+              whatIfState.key === whatIfVersionKey
+                ? whatIfState.validationErrors
+                : []
+            }
+            onCheck={handleCheckWhatIf}
+            onClearResult={handleClearWhatIfResult}
+            onClose={handleCloseWhatIf}
+          />
+        )}
     </div>
   );
 }

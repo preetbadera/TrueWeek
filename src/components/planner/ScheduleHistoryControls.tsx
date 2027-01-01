@@ -30,6 +30,7 @@ interface ScheduleHistoryControlsProps {
   isRestoring: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onOpenWhatIf?: () => void;
 }
 
 export default function ScheduleHistoryControls({
@@ -39,6 +40,7 @@ export default function ScheduleHistoryControls({
   isRestoring,
   onUndo,
   onRedo,
+  onOpenWhatIf,
 }: ScheduleHistoryControlsProps) {
   const [showList, setShowList] = useState(false);
 
@@ -95,6 +97,16 @@ export default function ScheduleHistoryControls({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenWhatIf && (
+            <button
+              type="button"
+              onClick={onOpenWhatIf}
+              className="inline-flex h-8 items-center justify-center rounded-full border border-[#BBF7D0] bg-[#ECFDF5] px-3.5 text-xs font-semibold text-[#14532D] transition-colors hover:bg-[#DCFCE7] cursor-pointer"
+            >
+              Can I say yes?
+            </button>
+          )}
+
           <button
             type="button"
             disabled={!canUndo}
