@@ -175,7 +175,7 @@ export default function WeekOverview({
             {formatDuration(remainingFreeMinutes)}
           </p>
           <p className="mt-2 text-[11px] text-[#567565]">
-            Buffer left after breaks ({formatDuration(summary.protectedBreakMinutes + summary.commitmentBufferMinutes)})
+            Left from now, after classes, breaks &amp; plans
           </p>
         </div>
 

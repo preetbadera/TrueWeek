@@ -138,12 +138,13 @@ aws amplifygen3 db lint --env preview --region ap-southeast-2
 
 ## Project Status
 
-- **Repository:** [https://github.com/preetbadera/TrueWeek](https://github.com/preetbadera/TrueWeek) (`main` synced at `3e3ad474956329ad2198661ef5676e75808e638b`).
-- **Live Preview (`hokmvkziie`, `ap-southeast-2`):** [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app) — backend **`READY`** (`/health` HTTP `200`), `1 applied, 0 pending` migrations, `db lint`: **`0` findings**.
+- **Repository:** [https://github.com/preetbadera/TrueWeek](https://github.com/preetbadera/TrueWeek) (`main` at `922c27d40f1e5d29983abaa9c2743710c90dea78`).
+- **Live Preview (`hokmvkziie`, `ap-southeast-2`, deployed from `3e3ad47`):** [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app) — backend **`READY`** (`/health` HTTP `200`), `1 applied, 0 pending` migrations, `db lint`: **`0` findings**. *Note: `hokmvkziie` does not yet include newer commits on `main` (`9c3be8c`, `96fc9c6`, and `922c27d`).*
   - **Verified live on `hokmvkziie` (read-only guest audit):** `/`, `/sign-in`, `/sign-up`, and `/planner` return HTTP `200`; `0` console/hydration/CSP/page errors; mobile `390×844` zero page-level overflow; current-week planning avoids elapsed time; blocked-time checkbox starts unticked with a future default; all 10/10 generated flexible sessions aligned to exact **15-minute boundaries** (for example, during that audit at `1:43 PM` local time, the first generated session started at `1:45 PM`).
   - **Verified on earlier previews:** Authenticated cloud persistence/account flows and raw HTTP headers (`it5pfwrl6a`); direct `Missed` shortfall tracking, `Done` persistence, and Week Rescue Undo/Re-apply (`jquvd2klkp`). Authenticated cloud UI flows have not yet been re-run live on `hokmvkziie`.
-- **Locally verified (`3e3ad47`):** `tsc --noEmit` (`0` errors) · `npm run lint` (`0` errors, `0` warnings) · `test:scheduler` **75/75** (23 suites) · `test:db` **19/19** (5 suites) · `npm run build` (passed).
-- **Production:** Untouched (no URL, no active deployment, `Deploy on push` disabled). Pending items before any production launch: upstream `better-auth` fix watch, optional nonce-based CSP, preview web access logging, optional authenticated smoke test on `hokmvkziie`, and hackathon submission media.
+- **Proof Screenshots:** Seven screenshots (`01`–`07`) are committed under `docs/proof/` (skill setup, landing page, Week Rescue section, planner overview, 7-day calendar, Week Rescue modal, and live Amplify preview deployment).
+- **Locally verified (`922c27d`):** `tsc --noEmit` (`0` errors, including on a clean clone without `.next/` or `next-env.d.ts`) · `npm run lint` (`0` errors, `0` warnings) · `test:scheduler` **80/80** (24 suites) · `test:db` **20/20** (5 suites) · `npm run build` (passed).
+- **Production:** Untouched (no URL, no active deployment, `Deploy on push` disabled). Pending items before any production launch: preview redeploy for `main`, upstream `better-auth` fix watch, optional nonce-based CSP, preview web access logging, and optional authenticated smoke test on preview.
 
 ---
 
