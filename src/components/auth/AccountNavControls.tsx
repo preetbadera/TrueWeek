@@ -122,6 +122,30 @@ export default function AccountNavControls({
     );
   }
 
+  if (authState.status === "unavailable") {
+    return (
+      <span
+        role="status"
+        title={authState.message}
+        className={`inline-flex items-center gap-1.5 font-medium ${
+          variant === "dark"
+            ? "h-9 rounded-full border border-amber-300/40 bg-amber-400/15 px-3.5 text-xs text-amber-100"
+            : compact
+              ? "h-9 rounded-xl border border-amber-200 bg-amber-50 px-3 text-xs text-amber-900"
+              : "h-10 rounded-xl border border-amber-200 bg-amber-50 px-3.5 text-xs text-amber-900"
+        }`}
+      >
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            variant === "dark" ? "bg-amber-300" : "bg-amber-600"
+          }`}
+          aria-hidden="true"
+        />
+        <span>Session unavailable</span>
+      </span>
+    );
+  }
+
   if (variant === "dark") {
     return (
       <div className="flex items-center gap-2">

@@ -12,6 +12,7 @@ import {
   undoScheduleAction,
 } from "@/app/planner/actions";
 import AccountNavControls from "@/components/auth/AccountNavControls";
+import SignOutButton from "@/components/auth/SignOutButton";
 import CloudImportConflictPanel from "./CloudImportConflictPanel";
 import {
   BookIcon,
@@ -911,6 +912,21 @@ function PlannerWorkspaceLoaded({
               >
                 <p className="font-semibold">Cloud connection unavailable</p>
                 <p className="mt-1">{cloudStatus.message}</p>
+                {cloudStatus.mode === "auth_unavailable" && (
+                  <div className="mt-3 flex flex-col gap-2.5 border-t border-rose-200/80 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="text-[11px] leading-relaxed text-rose-900">
+                      Only this browser&apos;s session cookie will be cleared so
+                      you can continue in guest mode. Your cloud planner data
+                      will not be deleted or modified.
+                    </p>
+                    <SignOutButton
+                      redirectTo="/planner"
+                      label="Clear session and continue as guest"
+                      pendingLabel="Clearing session..."
+                      className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-rose-300 bg-white px-4 text-xs font-semibold text-rose-950 shadow-2xs transition-colors hover:bg-rose-100"
+                    />
+                  </div>
+                )}
               </div>
             )}
 

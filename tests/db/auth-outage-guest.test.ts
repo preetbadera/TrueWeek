@@ -20,11 +20,39 @@ import type { PlannerInputsPayload } from "../../src/lib/planner/types";
 import type { WeekRescueEvent } from "../../src/lib/scheduler/types";
 
 type CookieItem = { name: string; value: string };
+type CookieSetRecord = {
+  name: string;
+  value: string;
+  options?: {
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: string;
+    path?: string;
+    maxAge?: number;
+  };
+};
+
+let recordedCookieSets: CookieSetRecord[] = [];
 
 function makeCookieStore(items: CookieItem[]) {
   return {
     getAll: () => items.map((c) => ({ ...c })),
     get: (name: string) => items.find((c) => c.name === name),
+    set: (
+      name: string,
+      value: string,
+      options?: CookieSetRecord["options"]
+    ) => {
+      recordedCookieSets.push({ name, value, options });
+      const idx = activeCookies.findIndex((c) => c.name === name);
+      if (options?.maxAge === 0 || value === "") {
+        if (idx >= 0) activeCookies.splice(idx, 1);
+      } else if (idx >= 0) {
+        activeCookies[idx] = { name, value };
+      } else {
+        activeCookies.push({ name, value });
+      }
+    },
     toString: () => items.map((c) => `${c.name}=${encodeURIComponent(c.value)}`).join("; "),
   };
 }
@@ -425,6 +453,114 @@ describe("Step 8.9.5 — Guest mode & fail-closed auth outage guards", () => {
       if (!r.ok) assert.equal(r.reason, "auth_unavailable");
     }
     assert.ok(authHitCount > 0);
+    assert.equal(dbTouched, false);
+  });
+
+  it("clears all three Amplify session cookies on explicit sign-out during 503 and network errors, restores guest mode, and never touches PostgreSQL", async () => {
+    const sample = createSampleWeekWorkspace(WEEK_START, "Asia/Kolkata");
+    const inputs: PlannerInputsPayload = {
+      weekStartDate: sample.weekStartDate,
+      availability: sample.availability,
+      fixedCommitments: sample.fixedCommitments,
+      activities: sample.activities,
+      progress: sample.progress,
+      priorProgressTotals: sample.priorProgressTotals,
+      temporaryBlockedIntervals: sample.temporaryBlockedIntervals,
+      rescueEvents: sample.rescueEvents,
+    };
+
+    let dbTouched = false;
+    const spyRepo = createPlannerRepository({
+      resolveAuth: serverAuthMod.getCurrentUser,
+      getPool: async () => {
+        dbTouched = true;
+        throw new Error("PostgreSQL must not be accessed during outage recovery!");
+      },
+    });
+    const service = createCloudPlannerService({
+      resolveAuth: serverAuthMod.getCurrentUser,
+      repository: spyRepo,
+    });
+
+    const expectedCookies = [
+      "__Host-amplifygen3.session_token",
+      "__Secure-amplifygen3.session_token",
+      "amplifygen3.session_token",
+    ];
+
+    // Scenario A: HTTP 503 outage with stale session cookie
+    process.env.AMPLIFY_BACKEND_URL = mockBackendUrl;
+    process.env.AMPLIFY_BACKEND_PUBLISHABLE_KEY = "hpk_v1.local";
+    mockStatus = 503;
+    activeCookies = [
+      { name: "amplifygen3.session_token", value: "stale-tok" },
+      { name: "__Host-amplifygen3.session_token", value: "stale-host-tok" },
+      { name: "__Secure-amplifygen3.session_token", value: "stale-sec-tok" },
+    ];
+    recordedCookieSets = [];
+
+    // Before explicit clear: MUST fail closed (never auto-downgrade)
+    const beforeState = await service.loadInitialPlannerState(WEEK_START);
+    assert.equal(beforeState.cloudStatus.mode, "auth_unavailable");
+    const blockedPlan = await service.planWeek({ ...inputs });
+    assert.equal(blockedPlan.ok, false);
+    if (!blockedPlan.ok) assert.equal(blockedPlan.reason, "auth_unavailable");
+
+    // User explicitly clicks "Clear session and continue as guest" -> signOutOnServer()
+    await serverAuthMod.signOutOnServer();
+
+    assert.equal(recordedCookieSets.length, 3);
+    for (const cookieName of expectedCookies) {
+      const rec = recordedCookieSets.find((c) => c.name === cookieName);
+      assert.ok(rec, `expected clearing cookie for ${cookieName}`);
+      assert.equal(rec.value, "");
+      assert.equal(rec.options?.maxAge, 0);
+      assert.equal(rec.options?.httpOnly, true);
+      assert.equal(rec.options?.sameSite, "lax");
+      assert.equal(rec.options?.path, "/");
+      assert.equal(rec.options?.secure, cookieName.startsWith("__"));
+    }
+
+    // After explicit clear: getCurrentUser reports unauthenticated & guest plan succeeds
+    authHitCount = 0;
+    const afterUser = await serverAuthMod.getCurrentUser();
+    assert.deepEqual(afterUser, { status: "unauthenticated", user: null });
+    assert.equal(authHitCount, 0);
+
+    const afterState = await service.loadInitialPlannerState(WEEK_START);
+    assert.equal(afterState.cloudStatus.mode, "guest");
+    const guestPlan = await service.planWeek({
+      ...inputs,
+      generatedBy: "initial_plan",
+      generatedAt: "2026-12-28T08:00:00Z",
+    });
+    assert.equal(guestPlan.ok, true);
+    if (guestPlan.ok) {
+      assert.equal(guestPlan.persistence, "guest");
+      assert.equal(guestPlan.schedule.version, 1);
+    }
+
+    // Scenario B: Network failure / sign-out endpoint throws
+    process.env.AMPLIFY_BACKEND_URL = "http://127.0.0.1:1";
+    activeCookies = [
+      { name: "amplifygen3.session_token", value: "stale-tok-net" },
+    ];
+    recordedCookieSets = [];
+
+    const netBlocked = await serverAuthMod.getCurrentUser();
+    assert.equal(netBlocked.status, "unavailable");
+
+    await serverAuthMod.signOutOnServer();
+    assert.deepEqual(
+      recordedCookieSets.map((c) => c.name),
+      expectedCookies
+    );
+    assert.equal(activeCookies.length, 0);
+
+    const netAfter = await serverAuthMod.getCurrentUser();
+    assert.deepEqual(netAfter, { status: "unauthenticated", user: null });
+
+    // Cloud database was NEVER touched at any point
     assert.equal(dbTouched, false);
   });
 });
