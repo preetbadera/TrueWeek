@@ -12,11 +12,12 @@ import type {
   IsoDate,
   ValidationIssue,
 } from "@/lib/planner/types";
-import type {
-  CommitmentVerdict,
-  ProposedCommitment,
-  SimulationConflict,
-  SimulationSuccess,
+import {
+  dedupeValidationErrors,
+  type CommitmentVerdict,
+  type ProposedCommitment,
+  type SimulationConflict,
+  type SimulationSuccess,
 } from "@/lib/scheduler/what-if";
 
 const DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -75,6 +76,23 @@ function addIsoDays(isoDate: IsoDate, offset: number): IsoDate {
   return `${String(dt.getUTCFullYear()).padStart(4, "0")}-${String(
     dt.getUTCMonth() + 1
   ).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+const FULL_DAY_LABELS = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+function formatWeekdayName(isoDate: IsoDate): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, m - 1, d);
+  return FULL_DAY_LABELS[dt.getUTCDay()] ?? isoDate;
 }
 
 function formatDayOption(isoDate: IsoDate, dayIndex: number): string {
@@ -231,8 +249,18 @@ export default function WhatIfModal({
     onCheck(proposed);
   }
 
-  const displayError = formError ?? errorMessage;
+  const rawDisplayError = formError ?? errorMessage;
   const activeValidationErrors = formError ? [] : validationErrors;
+  const dedupedError = rawDisplayError
+    ? dedupeValidationErrors(rawDisplayError, activeValidationErrors)
+    : null;
+
+  const hardConflicts = result
+    ? result.conflicts.filter((c) => c.kind !== "outside_availability")
+    : [];
+  const outsideAvailabilityConflicts = result
+    ? result.conflicts.filter((c) => c.kind === "outside_availability")
+    : [];
 
   const tradeoffChips: {
     key: string;
@@ -264,6 +292,13 @@ export default function WhatIfModal({
         tone: "rose",
       });
     }
+    if (result.outsideAvailabilityMinutes > 0) {
+      tradeoffChips.push({
+        key: "outside-hours",
+        label: `${formatDuration(result.outsideAvailabilityMinutes)} beyond usual hours`,
+        tone: "amber",
+      });
+    }
     if (result.flexibleMinutesReduced > 0) {
       tradeoffChips.push({
         key: "flex-cut",
@@ -271,13 +306,11 @@ export default function WhatIfModal({
         tone: "amber",
       });
     }
-    if (result.diff.movedSessions.length > 0) {
+    if (result.diff.movedSessions.length === 0) {
       tradeoffChips.push({
-        key: "moved",
-        label: `Moves ${result.diff.movedSessions.length} ${
-          result.diff.movedSessions.length === 1 ? "session" : "sessions"
-        }`,
-        tone: "amber",
+        key: "moves-nothing",
+        label: "Moves nothing",
+        tone: result.verdict === "fits" ? "positive" : "neutral",
       });
     }
     if (result.diff.shortenedSessions.length > 0) {
@@ -564,16 +597,16 @@ export default function WhatIfModal({
               )}
             </div>
 
-            {displayError && (
+            {dedupedError && (
               <div
                 role="alert"
                 className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs leading-relaxed text-rose-950"
               >
                 <p className="font-semibold">Couldn&apos;t check this time</p>
-                <p className="mt-0.5 text-rose-900">{displayError}</p>
-                {activeValidationErrors.length > 0 && (
+                <p className="mt-0.5 text-rose-900">{dedupedError.message}</p>
+                {dedupedError.extras.length > 0 && (
                   <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-rose-900">
-                    {activeValidationErrors.map((err, idx) => (
+                    {dedupedError.extras.map((err, idx) => (
                       <li key={`${err.code}-${idx}`}>{err.message}</li>
                     ))}
                   </ul>
@@ -625,17 +658,55 @@ export default function WhatIfModal({
                   </div>
                 )}
 
-                {result.conflicts.length > 0 && (
+                {result.diff.movedSessions.length > 0 && (
+                  <div className="space-y-1.5 border-t border-current/15 pt-2.5 text-xs">
+                    <p className="font-semibold">What moves</p>
+                    <ul className="space-y-1 opacity-90">
+                      {result.diff.movedSessions.map((m) => (
+                        <li
+                          key={`${m.sessionId}-${m.fromDate}-${m.fromRange.startMinute}-${m.toDate}-${m.toRange.startMinute}`}
+                        >
+                          <span className="font-medium">{m.title}:</span>{" "}
+                          {formatWeekdayName(m.fromDate)}{" "}
+                          {minutesToTimeLabel(m.fromRange.startMinute)} →{" "}
+                          {formatWeekdayName(m.toDate)}{" "}
+                          {minutesToTimeLabel(m.toRange.startMinute)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {hardConflicts.length > 0 && (
                   <div className="space-y-1.5 border-t border-rose-200/70 pt-2.5 text-xs">
                     <p className="font-semibold text-rose-950">Conflicts</p>
                     <ul className="space-y-1 text-rose-900">
-                      {result.conflicts.map((c) => (
-                        <li key={`${c.kind}-${c.id}-${c.date}`}>
+                      {hardConflicts.map((c) => (
+                        <li key={`${c.kind}-${c.id}-${c.date}-${c.timeRange.startMinute}`}>
                           <span className="font-medium">
                             {conflictKindLabel(c.kind)}:
                           </span>{" "}
                           {c.title} ({minutesToTimeLabel(c.timeRange.startMinute)}
                           –{minutesToTimeLabel(c.timeRange.endMinute)})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {outsideAvailabilityConflicts.length > 0 && (
+                  <div className="space-y-1.5 border-t border-amber-200/80 pt-2.5 text-xs">
+                    <p className="font-semibold">Beyond usual hours</p>
+                    <ul className="space-y-1 opacity-90">
+                      {outsideAvailabilityConflicts.map((c) => (
+                        <li key={`${c.kind}-${c.id}-${c.date}-${c.timeRange.startMinute}`}>
+                          {formatWeekdayName(c.date)}{" "}
+                          {minutesToTimeLabel(c.timeRange.startMinute)}–
+                          {minutesToTimeLabel(c.timeRange.endMinute)} (
+                          {formatDuration(
+                            c.timeRange.endMinute - c.timeRange.startMinute
+                          )}{" "}
+                          outside usual hours)
                         </li>
                       ))}
                     </ul>
@@ -653,6 +724,32 @@ export default function WhatIfModal({
                         </li>
                       ))}
                     </ul>
+                  </div>
+                )}
+
+                {result.suggestedAlternative && (
+                  <div className="rounded-xl border border-[#BBF7D0] bg-[#ECFDF5] px-3 py-2.5 text-xs text-[#082D1C]">
+                    <p className="font-semibold text-[#14532D]">
+                      Better time:{" "}
+                      {formatWeekdayName(result.suggestedAlternative.date)}{" "}
+                      {minutesToTimeLabel(
+                        result.suggestedAlternative.timeRange.startMinute
+                      )}
+                      –
+                      {minutesToTimeLabel(
+                        result.suggestedAlternative.timeRange.endMinute
+                      )}
+                    </p>
+                    <p className="mt-0.5 text-[#14532D]/90">
+                      {result.suggestedAlternative.movedSessionCount === 0
+                        ? "Moves nothing"
+                        : `Moves ${result.suggestedAlternative.movedSessionCount} ${
+                            result.suggestedAlternative.movedSessionCount === 1
+                              ? "session"
+                              : "sessions"
+                          }`}{" "}
+                      · Suggestion only — not added or saved
+                    </p>
                   </div>
                 )}
               </div>

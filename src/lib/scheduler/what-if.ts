@@ -136,9 +136,19 @@ export interface FlexibleWorkReduction {
   reducedMinutes: number;
 }
 
+export interface SuggestedAlternative {
+  date: IsoDate;
+  timeRange: TimeRange;
+  durationMinutes: number;
+  verdict: "fits" | "fits_with_tradeoffs";
+  verdictLabel: CommitmentVerdictLabel;
+  movedSessionCount: number;
+  summary: string;
+}
+
 export interface SimulationSuccess {
   ok: true;
-  /** True only when there are zero hard conflicts and zero fixed/min/deadline regressions. */
+  /** True when there are zero hard conflicts and zero fixed/min/deadline regressions. */
   fits: boolean;
   verdict: CommitmentVerdict;
   /** Simple user-facing verdict label (no raw scores or internal severity terms). */
@@ -153,6 +163,8 @@ export interface SimulationSuccess {
     durationMinutes: number;
   };
   conflicts: SimulationConflict[];
+  /** Total uncovered minutes extending beyond daily usableWindows (soft trade-off, Option C). */
+  outsideAvailabilityMinutes: number;
   newShortfalls: ShortfallChange[];
   increasedShortfalls: ShortfallChange[];
   fixedShortfallAddedMinutes: number;
@@ -164,6 +176,8 @@ export interface SimulationSuccess {
   freeTimeReducedMinutes: number;
   lateEveningMinutesAdded: number;
   restDayMinutesAdded: number;
+  /** Verified better slot returned by bounded re-simulation, or null if none improves on the proposal. */
+  suggestedAlternative: SuggestedAlternative | null;
   diff: ScheduleDiff;
   warnings: ValidationIssue[];
 }
@@ -244,6 +258,9 @@ function mergeAppliedRescueBlocks(
   return merged;
 }
 
+const MAX_ALTERNATIVE_EVALUATIONS = 18;
+const ALTERNATIVE_STEP_MINUTES = 30;
+
 function formatMinutesPlain(minutes: number): string {
   const rounded = Math.max(0, Math.round(minutes));
   const h = Math.floor(rounded / 60);
@@ -253,9 +270,51 @@ function formatMinutesPlain(minutes: number): string {
   return `${h}h ${m}m`;
 }
 
+function formatMinutesLong(minutes: number): string {
+  const rounded = Math.max(0, Math.round(minutes));
+  const h = Math.floor(rounded / 60);
+  const m = rounded % 60;
+  const hLabel = h === 1 ? "1 hour" : `${h} hours`;
+  const mLabel = m === 1 ? "1 minute" : `${m} minutes`;
+  if (h === 0) return mLabel;
+  if (m === 0) return hLabel;
+  return `${hLabel} ${mLabel}`;
+}
+
+/**
+ * Pure helper that deduplicates a primary error message against structured
+ * ValidationIssue entries (stripping optional `"field: "` prefix), preserving
+ * unrelated errors verbatim.
+ */
+export function dedupeValidationErrors(
+  primaryMessage: string,
+  validationErrors: readonly ValidationIssue[]
+): { message: string; extras: ValidationIssue[] } {
+  const trimmedPrimary = primaryMessage.trim();
+  const matchesMessage = (err: ValidationIssue): boolean => {
+    const msg = err.message.trim();
+    if (!msg) return false;
+    return (
+      trimmedPrimary === msg ||
+      trimmedPrimary === `${err.field}: ${msg}` ||
+      trimmedPrimary.endsWith(`: ${msg}`)
+    );
+  };
+
+  if (validationErrors.length === 1 && matchesMessage(validationErrors[0])) {
+    return { message: validationErrors[0].message, extras: [] };
+  }
+
+  return {
+    message: primaryMessage,
+    extras: validationErrors.filter((err) => !matchesMessage(err)),
+  };
+}
+
 function buildSummaryText(params: {
   verdict: CommitmentVerdict;
   conflicts: readonly SimulationConflict[];
+  outsideAvailabilityMinutes: number;
   fixedShortfallAddedMinutes: number;
   minimumShortfallAddedMinutes: number;
   flexibleShortfallAddedMinutes: number;
@@ -269,6 +328,7 @@ function buildSummaryText(params: {
   const {
     verdict,
     conflicts,
+    outsideAvailabilityMinutes,
     fixedShortfallAddedMinutes,
     minimumShortfallAddedMinutes,
     flexibleShortfallAddedMinutes,
@@ -280,16 +340,15 @@ function buildSummaryText(params: {
     diff,
   } = params;
 
+  const hardConflicts = conflicts.filter((c) => c.kind !== "outside_availability");
+
   if (verdict === "cant_fit") {
     const reasons: string[] = [];
-    if (conflicts.length > 0) {
-      const first = conflicts[0];
-      const more = conflicts.length > 1 ? ` and ${conflicts.length - 1} more` : "";
-      if (first.kind === "outside_availability") {
-        reasons.push(`falls outside your available hours${more}`);
-      } else {
-        reasons.push(`overlaps ${first.title}${more}`);
-      }
+    if (hardConflicts.length > 0) {
+      const first = hardConflicts[0];
+      const more =
+        hardConflicts.length > 1 ? ` and ${hardConflicts.length - 1} more` : "";
+      reasons.push(`overlaps ${first.title}${more}`);
     }
     if (deadlineRisks.length > 0) {
       reasons.push(
@@ -297,33 +356,63 @@ function buildSummaryText(params: {
       );
     }
     if (fixedShortfallAddedMinutes > 0) {
-      reasons.push(`leaves ${formatMinutesPlain(fixedShortfallAddedMinutes)} of fixed work unscheduled`);
+      reasons.push(
+        `leaves ${formatMinutesPlain(fixedShortfallAddedMinutes)} of fixed work unscheduled`
+      );
     }
     if (minimumShortfallAddedMinutes > 0) {
-      reasons.push(`drops ${formatMinutesPlain(minimumShortfallAddedMinutes)} below minimum targets`);
+      reasons.push(
+        `drops ${formatMinutesPlain(minimumShortfallAddedMinutes)} below minimum targets`
+      );
+    }
+    if (outsideAvailabilityMinutes > 0) {
+      reasons.push(
+        `extends ${formatMinutesLong(outsideAvailabilityMinutes)} beyond your usual available time`
+      );
     }
     return `Can't fit cleanly — ${reasons.join(", ")}.`;
   }
 
   if (verdict === "fits_with_tradeoffs") {
     const notes: string[] = [];
+    if (outsideAvailabilityMinutes > 0) {
+      notes.push(
+        `extends ${formatMinutesLong(outsideAvailabilityMinutes)} beyond your usual available time`
+      );
+    }
     const moved = diff.movedSessions.length;
     const shortened = diff.shortenedSessions.length;
-    if (moved > 0) notes.push(`moves ${moved} ${moved === 1 ? "session" : "sessions"}`);
-    if (shortened > 0) notes.push(`shortens ${shortened} ${shortened === 1 ? "session" : "sessions"}`);
+    if (moved > 0) {
+      notes.push(`moves ${moved} ${moved === 1 ? "session" : "sessions"}`);
+    }
+    if (shortened > 0) {
+      notes.push(
+        `shortens ${shortened} ${shortened === 1 ? "session" : "sessions"}`
+      );
+    }
     if (flexibleShortfallAddedMinutes > 0) {
-      notes.push(`leaves ${formatMinutesPlain(flexibleShortfallAddedMinutes)} flexible work short`);
+      notes.push(
+        `leaves ${formatMinutesPlain(flexibleShortfallAddedMinutes)} flexible work short`
+      );
     } else if (flexibleMinutesReduced > 0) {
-      notes.push(`reduces flexible work by ${formatMinutesPlain(flexibleMinutesReduced)}`);
+      notes.push(
+        `reduces flexible work by ${formatMinutesPlain(flexibleMinutesReduced)}`
+      );
     }
     if (lateEveningMinutesAdded > 0) {
-      notes.push(`adds ${formatMinutesPlain(lateEveningMinutesAdded)} late in the evening`);
+      notes.push(
+        `adds ${formatMinutesPlain(lateEveningMinutesAdded)} late in the evening`
+      );
     }
     if (restDayMinutesAdded > 0) {
-      notes.push(`adds ${formatMinutesPlain(restDayMinutesAdded)} on a rest day`);
+      notes.push(
+        `adds ${formatMinutesPlain(restDayMinutesAdded)} on a rest day`
+      );
     }
     if (notes.length === 0 && freeTimeReducedMinutes > 0) {
-      notes.push(`uses ${formatMinutesPlain(freeTimeReducedMinutes)} of open free time`);
+      notes.push(
+        `uses ${formatMinutesPlain(freeTimeReducedMinutes)} of open free time`
+      );
     }
     return `Fits with trade-offs — ${notes.join(", ")}.`;
   }
@@ -349,6 +438,348 @@ function makeValidationError(
   };
 }
 
+function roundUpToStep(minute: number, step: number): number {
+  return Math.ceil(minute / step) * step;
+}
+
+interface CandidateSlot {
+  date: IsoDate;
+  timeRange: TimeRange;
+  tier: 0 | 1;
+}
+
+function scoreAlternativeTuple(
+  sim: SimulationSuccess,
+  proposedDate: IsoDate
+): readonly number[] {
+  return [
+    sim.verdict === "fits" ? 0 : 1,
+    sim.outsideAvailabilityMinutes,
+    sim.diff.movedSessions.length,
+    sim.diff.shortenedSessions.length + sim.diff.removedSessionIds.length,
+    sim.flexibleMinutesReduced,
+    sim.lateEveningMinutesAdded + sim.restDayMinutesAdded,
+    sim.freeTimeReducedMinutes,
+    sim.proposed.date === proposedDate ? 0 : 1,
+    sim.proposed.timeRange.startMinute,
+  ];
+}
+
+function compareTuples(a: readonly number[], b: readonly number[]): number {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+function isStrictlyBetterThanCurrent(
+  alt: SimulationSuccess,
+  current: Pick<
+    SimulationSuccess,
+    | "verdict"
+    | "outsideAvailabilityMinutes"
+    | "diff"
+    | "flexibleMinutesReduced"
+    | "lateEveningMinutesAdded"
+    | "restDayMinutesAdded"
+  >
+): boolean {
+  if (current.verdict === "cant_fit") return alt.verdict !== "cant_fit";
+  if (alt.verdict === "fits" && current.verdict === "fits_with_tradeoffs") {
+    return true;
+  }
+  if (
+    alt.outsideAvailabilityMinutes < current.outsideAvailabilityMinutes &&
+    alt.diff.movedSessions.length <= current.diff.movedSessions.length
+  ) {
+    return true;
+  }
+  if (alt.diff.movedSessions.length < current.diff.movedSessions.length) {
+    return true;
+  }
+  if (
+    alt.diff.movedSessions.length === current.diff.movedSessions.length &&
+    alt.flexibleMinutesReduced < current.flexibleMinutesReduced
+  ) {
+    return true;
+  }
+  const currentSpill =
+    current.lateEveningMinutesAdded + current.restDayMinutesAdded;
+  const altSpill = alt.lateEveningMinutesAdded + alt.restDayMinutesAdded;
+  if (
+    alt.diff.movedSessions.length === current.diff.movedSessions.length &&
+    alt.outsideAvailabilityMinutes <= current.outsideAvailabilityMinutes &&
+    altSpill < currentSpill
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectCandidateSlots(params: {
+  baselineFreeSlots: WeeklySchedule["freeSlots"];
+  baseAvailDays: {
+    date: IsoDate;
+    usableWindows: TimeRange[];
+    lockedSessions: { timeRange: TimeRange }[];
+  }[];
+  mergedTempBlocks: readonly TemporaryBlockedInterval[];
+  proposedDate: IsoDate;
+  proposedRange: TimeRange;
+  durationMinutes: number;
+  effectiveCutoff?: SchedulingCutoff;
+}): CandidateSlot[] {
+  const {
+    baselineFreeSlots,
+    baseAvailDays,
+    mergedTempBlocks,
+    proposedDate,
+    proposedRange,
+    durationMinutes,
+    effectiveCutoff,
+  } = params;
+
+  const seen = new Set<string>();
+  const tier0ByDate = new Map<IsoDate, CandidateSlot[]>();
+  const tier1ByDate = new Map<IsoDate, CandidateSlot[]>();
+
+  const minAllowedStart = (date: IsoDate): number => {
+    if (!effectiveCutoff) return 0;
+    if (date < effectiveCutoff.effectiveDate) return 1441;
+    if (date === effectiveCutoff.effectiveDate) return effectiveCutoff.effectiveMinute;
+    return 0;
+  };
+
+  const pushUnique = (
+    map: Map<IsoDate, CandidateSlot[]>,
+    date: IsoDate,
+    startMinute: number,
+    tier: 0 | 1
+  ) => {
+    const endMinute = startMinute + durationMinutes;
+    if (endMinute > 1440) return;
+    if (startMinute < minAllowedStart(date)) return;
+    if (
+      date === proposedDate &&
+      startMinute === proposedRange.startMinute &&
+      endMinute === proposedRange.endMinute
+    ) {
+      return;
+    }
+    const key = `${date}:${startMinute}-${endMinute}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const list = map.get(date) ?? [];
+    list.push({ date, timeRange: { startMinute, endMinute }, tier });
+    map.set(date, list);
+  };
+
+  // Tier 0: baseline freeSlots (guaranteed in-window, conflict-free, and zero activity overlap)
+  for (const slot of baselineFreeSlots) {
+    if (slot.durationMinutes < durationMinutes) continue;
+    const earliest = Math.max(slot.timeRange.startMinute, minAllowedStart(slot.date));
+    const latestStart = slot.timeRange.endMinute - durationMinutes;
+    if (earliest > latestStart) continue;
+
+    // Try exact start first if it aligns nicely, then 30-minute grid steps
+    const alignedStart = roundUpToStep(earliest, ALTERNATIVE_STEP_MINUTES);
+    if (earliest <= latestStart && earliest % 15 === 0) {
+      pushUnique(tier0ByDate, slot.date, earliest, 0);
+    }
+    for (
+      let s = alignedStart;
+      s <= latestStart;
+      s += ALTERNATIVE_STEP_MINUTES
+    ) {
+      pushUnique(tier0ByDate, slot.date, s, 0);
+      if ((tier0ByDate.get(slot.date)?.length ?? 0) >= 4) break;
+    }
+  }
+
+  // Tier 1: in-window intervals free of locked commitments, protected breaks, and active blocks
+  for (const day of baseAvailDays) {
+    if (day.usableWindows.length === 0) continue;
+    const blockers: TimeRange[] = day.lockedSessions.map((l) => l.timeRange);
+    for (const blk of mergedTempBlocks) {
+      if (blk.active && blk.date === day.date) {
+        blockers.push(blk.timeRange);
+      }
+    }
+    const openInWindow = subtractTimeRanges(day.usableWindows, blockers);
+    for (const win of openInWindow) {
+      const earliest = Math.max(win.startMinute, minAllowedStart(day.date));
+      const latestStart = win.endMinute - durationMinutes;
+      if (earliest > latestStart) continue;
+      const alignedStart = roundUpToStep(earliest, ALTERNATIVE_STEP_MINUTES);
+      if (earliest % 15 === 0) {
+        pushUnique(tier1ByDate, day.date, earliest, 1);
+      }
+      for (
+        let s = alignedStart;
+        s <= latestStart;
+        s += ALTERNATIVE_STEP_MINUTES
+      ) {
+        pushUnique(tier1ByDate, day.date, s, 1);
+        if ((tier1ByDate.get(day.date)?.length ?? 0) >= 3) break;
+      }
+    }
+  }
+
+  // Round-robin across distinct days so one busy day doesn't crowd out the rest of the week.
+  // Order days starting with the proposed date, then future days, then earlier valid days.
+  const orderedDates = [...new Set([...tier0ByDate.keys(), ...tier1ByDate.keys()])].sort(
+    (a, b) => {
+      const rank = (d: IsoDate) => (d === proposedDate ? 0 : d > proposedDate ? 1 : 2);
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+  );
+
+  const candidates: CandidateSlot[] = [];
+  const interleave = (map: Map<IsoDate, CandidateSlot[]>) => {
+    let round = 0;
+    while (candidates.length < MAX_ALTERNATIVE_EVALUATIONS) {
+      let addedAny = false;
+      for (const d of orderedDates) {
+        const list = map.get(d);
+        if (list && round < list.length) {
+          candidates.push(list[round]);
+          addedAny = true;
+          if (candidates.length >= MAX_ALTERNATIVE_EVALUATIONS) return;
+        }
+      }
+      if (!addedAny) return;
+      round += 1;
+    }
+  };
+
+  interleave(tier0ByDate);
+  interleave(tier1ByDate);
+  return candidates;
+}
+
+function findBetterTimeSuggestion(params: {
+  input: SimulateCommitmentInput;
+  baselineFreeSlots: WeeklySchedule["freeSlots"];
+  baseAvailDays: {
+    date: IsoDate;
+    usableWindows: TimeRange[];
+    lockedSessions: { timeRange: TimeRange }[];
+  }[];
+  mergedTempBlocks: readonly TemporaryBlockedInterval[];
+  proposed: ProposedCommitment;
+  proposedTitle: string;
+  proposedType: FixedCommitmentType;
+  proposedRange: TimeRange;
+  effectiveCutoff?: SchedulingCutoff;
+  currentOutcome: Pick<
+    SimulationSuccess,
+    | "verdict"
+    | "outsideAvailabilityMinutes"
+    | "diff"
+    | "flexibleMinutesReduced"
+    | "lateEveningMinutesAdded"
+    | "restDayMinutesAdded"
+  >;
+}): SuggestedAlternative | null {
+  const {
+    input,
+    baselineFreeSlots,
+    baseAvailDays,
+    mergedTempBlocks,
+    proposed,
+    proposedTitle,
+    proposedType,
+    proposedRange,
+    effectiveCutoff,
+    currentOutcome,
+  } = params;
+
+  const durationMinutes = proposedRange.endMinute - proposedRange.startMinute;
+  const candidates = collectCandidateSlots({
+    baselineFreeSlots,
+    baseAvailDays,
+    mergedTempBlocks,
+    proposedDate: proposed.date,
+    proposedRange,
+    durationMinutes,
+    effectiveCutoff,
+  });
+
+  let best: SimulationSuccess | null = null;
+  let bestScore: readonly number[] | null = null;
+
+  for (const candidate of candidates) {
+    const altRes = runSimulateCommitment(
+      {
+        ...input,
+        proposed: {
+          title: proposedTitle,
+          type: proposedType,
+          date: candidate.date,
+          timeRange: candidate.timeRange,
+          ...(proposed.bufferBeforeMinutes !== undefined
+            ? { bufferBeforeMinutes: proposed.bufferBeforeMinutes }
+            : {}),
+          ...(proposed.bufferAfterMinutes !== undefined
+            ? { bufferAfterMinutes: proposed.bufferAfterMinutes }
+            : {}),
+        },
+      },
+      false
+    );
+
+    if (!altRes.ok) continue;
+    if (altRes.verdict === "cant_fit") continue;
+    if (altRes.outsideAvailabilityMinutes > 0) continue;
+    if (altRes.conflicts.length > 0) continue;
+    if (altRes.fixedShortfallAddedMinutes > 0) continue;
+    if (altRes.minimumShortfallAddedMinutes > 0) continue;
+    if (altRes.deadlineRisks.length > 0) continue;
+    if (!isStrictlyBetterThanCurrent(altRes, currentOutcome)) continue;
+
+    const score = scoreAlternativeTuple(altRes, proposed.date);
+    if (
+      !best ||
+      !bestScore ||
+      compareTuples(score, bestScore) < 0 ||
+      (compareTuples(score, bestScore) === 0 &&
+        (altRes.proposed.date < best.proposed.date ||
+          (altRes.proposed.date === best.proposed.date &&
+            altRes.proposed.timeRange.startMinute <
+              best.proposed.timeRange.startMinute)))
+    ) {
+      best = altRes;
+      bestScore = score;
+    }
+
+    // Immediate exit on an ideal verified zero-move, zero-tradeoff slot
+    if (
+      altRes.verdict === "fits" &&
+      altRes.diff.movedSessions.length === 0 &&
+      altRes.diff.shortenedSessions.length === 0 &&
+      altRes.flexibleMinutesReduced === 0 &&
+      altRes.lateEveningMinutesAdded === 0 &&
+      altRes.restDayMinutesAdded === 0
+    ) {
+      break;
+    }
+  }
+
+  if (!best) return null;
+  return {
+    date: best.proposed.date,
+    timeRange: { ...best.proposed.timeRange },
+    durationMinutes: best.proposed.durationMinutes,
+    verdict: best.verdict === "fits" ? "fits" : "fits_with_tradeoffs",
+    verdictLabel: best.verdictLabel,
+    movedSessionCount: best.diff.movedSessions.length,
+    summary: best.summary,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Main Pure Entry Point
 // ---------------------------------------------------------------------------
@@ -359,6 +790,13 @@ function makeValidationError(
  */
 export function simulateCommitment(
   input: SimulateCommitmentInput
+): SimulateCommitmentResult {
+  return runSimulateCommitment(input, true);
+}
+
+function runSimulateCommitment(
+  input: SimulateCommitmentInput,
+  includeSuggestion: boolean
 ): SimulateCommitmentResult {
   if (!isRecord(input)) {
     return makeValidationError(
@@ -880,13 +1318,22 @@ export function simulateCommitment(
       measureRestDayMinutes(baseActs, restDays)
   );
 
+  const hardConflicts = conflicts.filter((c) => c.kind !== "outside_availability");
+  const outsideAvailabilityMinutes = conflicts
+    .filter((c) => c.kind === "outside_availability")
+    .reduce((sum, c) => sum + (c.timeRange.endMinute - c.timeRange.startMinute), 0);
+
+  // Option C (approved): ONLY outside_availability overhang is reclassified as a
+  // soft trade-off; ProtectedBreak, FixedCommitment, blocked_window, fixed/min
+  // shortfalls, and deadline risks all remain hard cant_fit constraints.
   const hasHardFailure =
-    conflicts.length > 0 ||
+    hardConflicts.length > 0 ||
     fixedShortfallAddedMinutes > 0 ||
     minimumShortfallAddedMinutes > 0 ||
     deadlineRisks.length > 0;
 
   const hasTradeoffs =
+    outsideAvailabilityMinutes > 0 ||
     flexibleShortfallAddedMinutes > 0 ||
     flexibleMinutesReduced > 0 ||
     lateEveningMinutesAdded > 0 ||
@@ -901,20 +1348,52 @@ export function simulateCommitment(
       ? "fits_with_tradeoffs"
       : "fits";
 
-  // Deduplicate warnings cleanly
+  // Deduplicate warnings cleanly (and emit explicit OUTSIDE_AVAILABILITY warning)
   const seenWarn = new Set<string>();
   const warnings: ValidationIssue[] = [];
-  for (const w of [
+  const rawWarnings: ValidationIssue[] = [
     ...baseValidation.warnings,
     ...commitValidation.warnings,
     ...simResult.warnings,
-  ]) {
+  ];
+  if (outsideAvailabilityMinutes > 0) {
+    rawWarnings.push({
+      severity: "warning",
+      code: "OUTSIDE_AVAILABILITY",
+      field: "proposed.timeRange",
+      message: `Extends ${formatMinutesLong(outsideAvailabilityMinutes)} beyond your usual available time.`,
+    });
+  }
+  for (const w of rawWarnings) {
     const key = `${w.code}::${w.field}::${w.message}`;
     if (!seenWarn.has(key)) {
       seenWarn.add(key);
       warnings.push(w);
     }
   }
+
+  const suggestedAlternative =
+    includeSuggestion && verdict !== "fits"
+      ? findBetterTimeSuggestion({
+          input,
+          baselineFreeSlots: clonedBaseline.freeSlots,
+          baseAvailDays: baseAvail.days,
+          mergedTempBlocks,
+          proposed,
+          proposedTitle,
+          proposedType,
+          proposedRange,
+          effectiveCutoff,
+          currentOutcome: {
+            verdict,
+            outsideAvailabilityMinutes,
+            diff,
+            flexibleMinutesReduced,
+            lateEveningMinutesAdded,
+            restDayMinutesAdded,
+          },
+        })
+      : null;
 
   return {
     ok: true,
@@ -924,6 +1403,7 @@ export function simulateCommitment(
     summary: buildSummaryText({
       verdict,
       conflicts,
+      outsideAvailabilityMinutes,
       fixedShortfallAddedMinutes,
       minimumShortfallAddedMinutes,
       flexibleShortfallAddedMinutes,
@@ -950,6 +1430,7 @@ export function simulateCommitment(
             ? 1
             : 0
     ),
+    outsideAvailabilityMinutes,
     newShortfalls: newShortfalls.sort((a, b) =>
       a.activityId < b.activityId ? -1 : a.activityId > b.activityId ? 1 : 0
     ),
@@ -977,6 +1458,7 @@ export function simulateCommitment(
     freeTimeReducedMinutes,
     lateEveningMinutesAdded,
     restDayMinutesAdded,
+    suggestedAlternative,
     diff,
     warnings,
   };

@@ -9,7 +9,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { scheduleWeek } from "../../src/lib/scheduler/engine";
-import { simulateCommitment } from "../../src/lib/scheduler/what-if";
+import {
+  dedupeValidationErrors,
+  simulateCommitment,
+} from "../../src/lib/scheduler/what-if";
 import type {
   Activity,
   SchedulerInput,
@@ -508,7 +511,7 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     });
     const baseline = buildBaseline(input);
 
-    // 1. Completely outside Mon usableWindows (22:00–23:30)
+    // 1. Completely outside Mon usableWindows (22:00–23:30) — Option C: soft trade-off with conflict & warning preserved
     const lateNight = simulateCommitment({
       baselineSchedule: baseline,
       schedulerInput: input,
@@ -520,12 +523,14 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     });
     assert.equal(lateNight.ok, true);
     if (!lateNight.ok) return;
-    assert.equal(lateNight.fits, false);
-    assert.equal(lateNight.verdict, "cant_fit");
-    assert.equal(lateNight.verdictLabel, "Can't fit cleanly");
+    assert.equal(lateNight.fits, true);
+    assert.equal(lateNight.verdict, "fits_with_tradeoffs");
+    assert.equal(lateNight.verdictLabel, "Yes, with trade-offs");
+    assert.equal(lateNight.outsideAvailabilityMinutes, 90);
     assert.equal(lateNight.conflicts.length, 1);
     assert.equal(lateNight.conflicts[0].kind, "outside_availability");
-    assert.match(lateNight.summary, /outside your available hours/i);
+    assert.ok(lateNight.warnings.some((w) => w.code === "OUTSIDE_AVAILABILITY"));
+    assert.match(lateNight.summary, /1 hour 30 minutes beyond your usual available time/i);
 
     // 2. Partial overhang on Mon (19:00–21:00 vs 09:00–20:00 -> 20:00–21:00 uncovered)
     const partial = simulateCommitment({
@@ -539,15 +544,19 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     });
     assert.equal(partial.ok, true);
     if (!partial.ok) return;
-    assert.equal(partial.fits, false);
+    assert.equal(partial.fits, true);
+    assert.equal(partial.verdict, "fits_with_tradeoffs");
+    assert.equal(partial.outsideAvailabilityMinutes, 60);
     assert.equal(partial.conflicts.length, 1);
     assert.equal(partial.conflicts[0].kind, "outside_availability");
     assert.deepEqual(partial.conflicts[0].timeRange, {
       startMinute: 1200,
       endMinute: 1260,
     });
+    assert.ok(partial.warnings.some((w) => w.code === "OUTSIDE_AVAILABILITY"));
+    assert.match(partial.summary, /1 hour beyond your usual available time/i);
 
-    // 3. Empty usableWindows day (Saturday)
+    // 3. Empty usableWindows day (Saturday) — Option C trade-off with conflict & warning preserved
     const emptyDay = simulateCommitment({
       baselineSchedule: baseline,
       schedulerInput: input,
@@ -559,8 +568,11 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     });
     assert.equal(emptyDay.ok, true);
     if (!emptyDay.ok) return;
-    assert.equal(emptyDay.fits, false);
+    assert.equal(emptyDay.fits, true);
+    assert.equal(emptyDay.verdict, "fits_with_tradeoffs");
+    assert.equal(emptyDay.outsideAvailabilityMinutes, 120);
     assert.equal(emptyDay.conflicts[0].kind, "outside_availability");
+    assert.ok(emptyDay.warnings.some((w) => w.code === "OUTSIDE_AVAILABILITY"));
 
     // 4. Fully inside usableWindows on Tuesday (unaffected by empty Saturday)
     const tuesday = addDaysToIsoDate(TEST_WEEK_START, 1);
@@ -577,6 +589,7 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     if (!inside.ok) return;
     assert.equal(inside.fits, true);
     assert.equal(inside.verdict, "fits");
+    assert.equal(inside.outsideAvailabilityMinutes, 0);
     assert.equal(inside.conflicts.length, 0);
   });
 
@@ -940,5 +953,326 @@ describe("what-if.ts — pure simulateCommitment()", () => {
     if (!laterNowRes.ok) {
       assert.equal(laterNowRes.validation.errors[0].code, "COMMITMENT_IN_PAST");
     }
+  });
+
+  it("handles Saturday 6–10 PM evening shift as a trade-off while keeping ProtectedBreak and fixed lectures hard conflicts", () => {
+    const saturday = addDaysToIsoDate(TEST_WEEK_START, 5);
+    const input = makeSimpleInput({
+      availability: makeAvailability({
+        usableWindowsForDay: () => [{ startMinute: 540, endMinute: 1200 }], // 09:00–20:00
+        protectedBreaks: [
+          {
+            id: "brk-sat-dinner",
+            label: "Dinner & unwind",
+            recurrence: { pattern: "once", startDate: saturday },
+            timeRange: { startMinute: 1170, endMinute: 1230 }, // Sat 19:30–20:30
+          },
+        ],
+      }),
+      fixedCommitments: [
+        makeCommitment({
+          id: "fix-sat-lecture",
+          title: "Weekend Lab Review",
+          recurrence: { pattern: "once", startDate: saturday },
+          timeRange: { startMinute: 1080, endMinute: 1140 }, // Sat 18:00–19:00
+        }),
+      ],
+    });
+    const baseline = buildBaseline(input);
+
+    // 1. Saturday 6–10 PM overlapping BOTH fixed lecture and ProtectedBreak -> cant_fit
+    const hardRes = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Evening Shift",
+        type: "work_shift",
+        date: saturday,
+        timeRange: { startMinute: 1080, endMinute: 1320 }, // 18:00–22:00
+      },
+    });
+    assert.equal(hardRes.ok, true);
+    if (!hardRes.ok) return;
+    assert.equal(hardRes.fits, false);
+    assert.equal(hardRes.verdict, "cant_fit");
+    assert.ok(hardRes.conflicts.some((c) => c.kind === "fixed_commitment"));
+    assert.ok(hardRes.conflicts.some((c) => c.kind === "protected_break"));
+    assert.ok(hardRes.conflicts.some((c) => c.kind === "outside_availability"));
+
+    // 2. Without the lecture or ProtectedBreak, Saturday 6–10 PM extends 2h past 8 PM -> fits_with_tradeoffs
+    const softOnlyInput = makeSimpleInput({
+      availability: makeAvailability({
+        usableWindowsForDay: () => [{ startMinute: 540, endMinute: 1200 }], // 09:00–20:00
+        protectedBreaks: [],
+      }),
+      fixedCommitments: [],
+    });
+    const softBase = buildBaseline(softOnlyInput);
+    const softRes = simulateCommitment({
+      baselineSchedule: softBase,
+      schedulerInput: softOnlyInput,
+      proposed: {
+        title: "Evening Shift",
+        type: "work_shift",
+        date: saturday,
+        timeRange: { startMinute: 1080, endMinute: 1320 }, // 18:00–22:00
+      },
+    });
+    assert.equal(softRes.ok, true);
+    if (!softRes.ok) return;
+    assert.equal(softRes.fits, true);
+    assert.equal(softRes.verdict, "fits_with_tradeoffs");
+    assert.equal(softRes.outsideAvailabilityMinutes, 120);
+    assert.equal(softRes.conflicts[0]?.kind, "outside_availability");
+    assert.ok(softRes.warnings.some((w) => w.code === "OUTSIDE_AVAILABILITY"));
+    assert.match(softRes.summary, /2 hours beyond your usual available time/i);
+    assert.ok(!/dinner/i.test(softRes.summary));
+  });
+
+  it("reports exact moved session titles/times, supports multiple moved sessions, and reports zero moves cleanly", () => {
+    const tuesday = addDaysToIsoDate(TEST_WEEK_START, 1);
+    const input = makeSimpleInput({
+      availability: makeAvailability({
+        usableWindowsForDay: (day) => {
+          if (day === 0) return [{ startMinute: 540, endMinute: 840 }]; // Mon 09:00–14:00 (both morning sessions)
+          if (day === 1) return [{ startMinute: 780, endMinute: 1020 }]; // Tue 13:00–17:00 (afternoon fallback)
+          return [];
+        },
+        protectedBreaks: [],
+        defaultBreakMinutes: 15,
+      }),
+      fixedCommitments: [],
+      activities: [
+        makeActivity({
+          id: "act-media",
+          title: "Media readings",
+          target: { mode: "flexible", unit: "minutes", period: "weekly", targetValue: 60 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 60,
+            canSplit: false,
+            preferredTimeOfDay: "morning",
+            avoidRestDays: true,
+          },
+        }),
+        makeActivity({
+          id: "act-journal",
+          title: "Reflection journal",
+          target: { mode: "flexible", unit: "minutes", period: "weekly", targetValue: 60 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 60,
+            canSplit: false,
+            preferredTimeOfDay: "morning",
+            avoidRestDays: true,
+          },
+        }),
+      ],
+    });
+    const baseline = buildBaseline(input);
+    const monSessions = baseline.sessions.filter(
+      (s) => s.sourceType === "activity" && s.date === TEST_WEEK_START
+    );
+    assert.equal(monSessions.length, 2);
+
+    // Block all of Monday morning -> both sessions move cleanly to Tuesday afternoon
+    const multiMove = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Workshop",
+        date: TEST_WEEK_START,
+        timeRange: { startMinute: 540, endMinute: 840 },
+      },
+    });
+    assert.equal(multiMove.ok, true);
+    if (!multiMove.ok) return;
+    assert.equal(multiMove.diff.movedSessions.length, 2);
+    const movedTitles = multiMove.diff.movedSessions.map((m) => m.title).sort();
+    assert.deepEqual(movedTitles, ["Media readings", "Reflection journal"]);
+    for (const m of multiMove.diff.movedSessions) {
+      assert.equal(m.fromDate, TEST_WEEK_START);
+      assert.equal(m.toDate, tuesday);
+    }
+
+    // Open Tuesday evening-end slot (16:00–17:00) -> moves nothing
+    const noMove = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Coffee chat",
+        date: tuesday,
+        timeRange: { startMinute: 960, endMinute: 1020 },
+      },
+    });
+    assert.equal(noMove.ok, true);
+    if (!noMove.ok) return;
+    assert.equal(noMove.diff.movedSessions.length, 0);
+  });
+
+  it("suggests a verified zero-move better time respecting breaks, fixed commitments, buffers, deadlines, and cutoff", () => {
+    const wednesday = addDaysToIsoDate(TEST_WEEK_START, 2);
+    const input = makeSimpleInput({
+      availability: makeAvailability({
+        usableWindowsForDay: (day) => {
+          if (day === 0) return [{ startMinute: 540, endMinute: 780 }]; // Mon 09:00–13:00
+          if (day === 1) return [{ startMinute: 540, endMinute: 780 }]; // Tue 09:00–13:00
+          if (day === 2) return [{ startMinute: 540, endMinute: 900 }]; // Wed 09:00–15:00
+          return [];
+        },
+        protectedBreaks: [
+          {
+            id: "brk-tue-lunch",
+            label: "Lunch",
+            recurrence: { pattern: "once", startDate: addDaysToIsoDate(TEST_WEEK_START, 1) },
+            timeRange: { startMinute: 660, endMinute: 720 }, // Tue 11:00–12:00
+          },
+        ],
+        defaultBreakMinutes: 15,
+      }),
+      fixedCommitments: [
+        makeCommitment({
+          id: "fix-mon-class",
+          title: "History Seminar",
+          recurrence: { pattern: "once", startDate: TEST_WEEK_START },
+          timeRange: { startMinute: 600, endMinute: 720 }, // Mon 10:00–12:00
+        }),
+      ],
+      activities: [
+        makeActivity({
+          id: "act-due",
+          title: "Policy Brief",
+          isDeadlineBased: true,
+          dueDate: wednesday,
+          target: { mode: "fixed", unit: "minutes", period: "total", targetValue: 60 },
+          preferences: {
+            minSessionMinutes: 60,
+            maxSessionMinutes: 60,
+            canSplit: false,
+            preferredTimeOfDay: "morning",
+            avoidRestDays: true,
+          },
+        }),
+      ],
+    });
+    const baseline = buildBaseline(input);
+
+    // Propose conflicting Monday slot (hits History Seminar) with 15m buffers and cutoff Mon 10:00
+    const res = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Shift",
+        type: "work_shift",
+        date: TEST_WEEK_START,
+        timeRange: { startMinute: 600, endMinute: 720 }, // 2h
+        bufferBeforeMinutes: 15,
+        bufferAfterMinutes: 15,
+      },
+      now: { date: TEST_WEEK_START, minute: 600 },
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.verdict, "cant_fit");
+    assert.ok(res.suggestedAlternative !== null, "expected a verified better time");
+    if (!res.suggestedAlternative) return;
+    assert.equal(res.suggestedAlternative.verdict, "fits");
+    assert.equal(res.suggestedAlternative.movedSessionCount, 0);
+    assert.equal(res.suggestedAlternative.durationMinutes, 120);
+    // Must strictly respect cutoff and avoid ProtectedBreak on Tuesday
+    assert.ok(
+      res.suggestedAlternative.date > TEST_WEEK_START ||
+        res.suggestedAlternative.timeRange.startMinute >= 600
+    );
+
+    // Independently re-verify the suggested alternative passes simulateCommitment()
+    const verifyAlt = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Shift",
+        type: "work_shift",
+        date: res.suggestedAlternative.date,
+        timeRange: res.suggestedAlternative.timeRange,
+        bufferBeforeMinutes: 15,
+        bufferAfterMinutes: 15,
+      },
+      now: { date: TEST_WEEK_START, minute: 600 },
+    });
+    assert.equal(verifyAlt.ok, true);
+    if (!verifyAlt.ok) return;
+    assert.equal(verifyAlt.verdict, "fits");
+    assert.equal(verifyAlt.conflicts.length, 0);
+    assert.equal(verifyAlt.deadlineRisks.length, 0);
+    assert.equal(verifyAlt.minimumShortfallAddedMinutes, 0);
+    assert.equal(verifyAlt.diff.movedSessions.length, 0);
+  });
+
+  it("returns no suggestedAlternative when no valid alternative exists in the active week", () => {
+    const input = makeSimpleInput({
+      availability: makeAvailability({
+        usableWindowsForDay: (day) =>
+          day === 0 ? [{ startMinute: 540, endMinute: 660 }] : [], // Only Mon 09:00–11:00
+        protectedBreaks: [],
+      }),
+      fixedCommitments: [
+        makeCommitment({
+          id: "fix-mon-full",
+          title: "All-Morning Lab",
+          recurrence: { pattern: "once", startDate: TEST_WEEK_START },
+          timeRange: { startMinute: 540, endMinute: 660 },
+        }),
+      ],
+      activities: [],
+    });
+    const baseline = buildBaseline(input);
+
+    const res = simulateCommitment({
+      baselineSchedule: baseline,
+      schedulerInput: input,
+      proposed: {
+        title: "Long Shift",
+        date: TEST_WEEK_START,
+        timeRange: { startMinute: 540, endMinute: 780 }, // 4h; no 4h window exists
+      },
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.verdict, "cant_fit");
+    assert.equal(res.suggestedAlternative, null);
+  });
+
+  it("deduplicates duplicate past-time validation messages while preserving unrelated errors", () => {
+    const pastErr = {
+      severity: "error" as const,
+      code: "COMMITMENT_IN_PAST",
+      field: "proposed",
+      message:
+        "Cannot simulate a commitment starting in elapsed time. Choose an upcoming slot.",
+    };
+    const otherErr = {
+      severity: "error" as const,
+      code: "INVALID_BUFFER",
+      field: "proposed.bufferBeforeMinutes",
+      message: "bufferBeforeMinutes must be a non-negative integer.",
+    };
+
+    // Guest format (identical primary + single validation issue) -> shown once
+    const guestDedup = dedupeValidationErrors(pastErr.message, [pastErr]);
+    assert.equal(guestDedup.message, pastErr.message);
+    assert.equal(guestDedup.extras.length, 0);
+
+    // Cloud format ("proposed: ..." prefix + single validation issue) -> shown once cleanly
+    const cloudDedup = dedupeValidationErrors(
+      `${pastErr.field}: ${pastErr.message}`,
+      [pastErr]
+    );
+    assert.equal(cloudDedup.message, pastErr.message);
+    assert.equal(cloudDedup.extras.length, 0);
+
+    // Unrelated validation error is NEVER suppressed
+    const multiDedup = dedupeValidationErrors(pastErr.message, [pastErr, otherErr]);
+    assert.equal(multiDedup.extras.length, 1);
+    assert.equal(multiDedup.extras[0].code, "INVALID_BUFFER");
   });
 });
