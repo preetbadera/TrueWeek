@@ -1,16 +1,25 @@
-# TrueWeek
-
-**Make room for what matters.**
+# TrueWeek – Make Room for What Matters.
 
 > **Your week just broke. TrueWeek shows you what it will cost to fix it.**
 
-TrueWeek is a realistic weekly planner for college students across **every academic discipline**. When classes, shifts, and unexpected disruptions overload a week, TrueWeek locks non-negotiable commitments, balances coursework and ongoing goals fairly, and shows honest shortfalls. Use **Can I Say Yes?** to preview a new commitment before accepting it, or **Week Rescue** to recover after plans break — where *cost* means trade-offs in **time, goals, and commitments** (never money). Try the live preview at **[https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app)**.
+TrueWeek is a realistic weekly planner for college students across **every academic discipline**. When classes, shifts, and unexpected disruptions overload a week, TrueWeek locks non-negotiable commitments, balances coursework and ongoing goals fairly, and shows honest shortfalls. Use **Can I Say Yes?** to preview a new commitment before accepting it, or **Week Rescue** to recover after plans break — where *cost* means trade-offs in **time, goals, and commitments** (never money).
+
+---
+
+## Hackathon Submission
+
+- **Live application (preview):** [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app)
+- **GitHub repository:** [https://github.com/preetbadera/TrueWeek](https://github.com/preetbadera/TrueWeek)
+- **Demo video:** [https://youtu.be/TN7yJU5ijMM](https://youtu.be/TN7yJU5ijMM)
+- **Published AWS Builder Center article:** [https://builder.aws.com/content/3OKcnT6clC4dpKvmMuFaiXGo572/trueweek-make-room-for-what-matters](https://builder.aws.com/content/3OKcnT6clC4dpKvmMuFaiXGo572/trueweek-make-room-for-what-matters)
+- **Deployment details:** AWS Amplify Gen 3 · App `trueweek` · Region `ap-southeast-2` · Preview deployment ID `ohe0eqzrcv` · Branch `source-upload` *(preview deployment only — production has not been deployed)*
+- **Category:** Daily Life Enhancement (`#daily-life-enhancement`)
 
 ---
 
 ## How to Use TrueWeek
 
-1. Open the live preview at [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app).
+1. Open the live preview application linked above.
 2. Continue in guest mode (saved in your browser) or create an email/password account for cloud sync.
 3. Set your weekly availability, rest days, breaks, and locked classes or shifts.
 4. Add your coursework, projects, deadlines, and ongoing goals with flexible, minimum, or fixed targets.
@@ -46,7 +55,7 @@ flowchart TD
 - **Current-Week Cutoff & 15-Minute Start Alignment** — Current-week planning and regeneration never place new sessions in elapsed time (preserving completed, historical, and unaffected sessions), and newly generated flexible sessions align forward to **15-minute boundaries** (`1:16 PM → 1:30 PM`, `1:37 PM → 1:45 PM`, `2:08 PM → 2:15 PM`) without shifting existing or preserved sessions.
 - **Availability & Locked Commitments** — Configure daily open hours, rest days, weekly/daily caps, and protected breaks. Lectures, labs, seminars, exams, work shifts, appointments, and linked overnight commitments remain strictly locked.
 - **Activities, Goals & Explicit Check-ins** — Minute or output-count targets (`fixed`, `minimum`, `flexible`; `daily`, `weekly`, `total`) with deadlines and preferences. Eligible ended activity sessions show **Done** / **Missed** controls (never on fixed commitments, breaks, or upcoming sessions; server-clock enforced in cloud mode). Progress separates **Completed**, **Upcoming**, **Needs check-in**, **Missed**, **Rescheduled**, and **Recovered** — unfinished work never inflates `Completed %`, and direct **Missed** check-ins update shortfalls immediately.
-- **Can I Say Yes? (Preview Before Accepting)** — Before committing to a new class, shift, or event, preview whether it fits inside the active week (optional title, type, and travel/buffer minutes). Returns one of three plain-English verdicts (**Yes, it fits**, **Yes, with trade-offs**, or **Can't fit cleanly**) with exact moved-session details (or **Moves nothing**), outside-availability trade-off overhang vs. non-negotiable `ProtectedBreak` / fixed-commitment hard conflicts, deadline risks, open-time cost, and bounded verified **Better time** suggestions (never auto-added). Strictly read-only: never saves a commitment or modifies your schedule, history, or Undo stack. Guests run the pure browser-safe engine locally; authenticated users call `simulateCommitmentAction` with server-side SHA-256 fingerprint, IANA timezone, and stale-baseline checks. *(Note: the live preview `24ow4f7kn5` runs commit `75b260a`; the Option C overhang split, exact moved-session list, better-time suggestions, and deduplicated past-time alert are verified locally and not yet deployed.)*
+- **Can I Say Yes? (Preview Before Accepting)** — Before committing to a new class, shift, or event, preview whether it fits inside the active week (optional title, type, and travel/buffer minutes). Returns one of three plain-English verdicts (**Yes, it fits**, **Yes, with trade-offs**, or **Can't fit cleanly**) with exact moved-session details (or **Moves nothing**), outside-availability trade-off overhang vs. non-negotiable `ProtectedBreak` / fixed-commitment hard conflicts, deadline risks, open-time cost, and bounded verified **Better time** suggestions (never auto-added). Strictly read-only: never saves a commitment or modifies your schedule, history, or Undo stack. Guests run the pure browser-safe engine locally; authenticated users call `simulateCommitmentAction` with server-side SHA-256 fingerprint, IANA timezone, and stale-baseline checks.
 - **Week Rescue & Direct Missed Recovery (Recover After Disruptions)** — Distinct from **Can I Say Yes?**, **Week Rescue** fixes a week after plans break: describe a disruption, optionally block a future time window (unticked by default), or recover directly missed sessions (unresolved misses preselected; unconfirmed ended unchecked). The centred modal shows up to three plain-English choices (`Recommended` when available) with expandable detailed trade-offs, exact attribution (`movedSessions` / `addedSessions`), preserved missed history, and duplicate-recovery blocking.
 - **Safe Undo & Re-apply** — Full snapshots carry a canonical SHA-256 `constraintsFingerprint` and monotonically increasing versions (`v1 → v2 → v3 → …`). Undo/Re-apply restores statuses, `missedMinutes`, and recovery state symmetrically while rejecting stale restores.
 - **Guest Mode & Explicit Cloud Import** — Start immediately in guest mode or sign in with email/password. Signing in with existing local data never auto-imports or overwrites; students preview and explicitly confirm importing into an empty account or replacing an existing cloud plan atomically.
@@ -140,20 +149,18 @@ aws amplifygen3 db lint --env preview --region ap-southeast-2
 
 ## Project Status
 
-- **Repository:** [https://github.com/preetbadera/TrueWeek](https://github.com/preetbadera/TrueWeek) (`main` at `75b260af9fe846af31d1f9163b9bedf03e778121`).
-- **Live Preview (`24ow4f7kn5`, `ap-southeast-2`, deployed from `75b260a`):** [https://preview-4hyk--trueweek.amplify.app](https://preview-4hyk--trueweek.amplify.app) — backend **`READY`** (`/health` HTTP `200`), `1 applied, 0 pending` migrations (latest migration run: `SUCCEEDED`, `0 applied, 1 skipped`).
-  - **Verified live on `24ow4f7kn5` (guest mode):** `/`, `/sign-in`, `/sign-up`, and `/planner` return HTTP `200`; `0` console/hydration/CSP/page errors; mobile `390×844` zero horizontal overflow; **Can I Say Yes?** executes browser-side with `0` network requests, opens/closes via `Escape` and backdrop, returns `Yes, it fits`, and leaves `Plan v1` and calendar entries unchanged after reload.
-  - **Verified live on `24ow4f7kn5` (authenticated cloud smoke test, non-destructive):** `/planner` loaded in `authenticated_ready` mode (`0` console/hydration/CSP/4xx/5xx errors across 32 requests); **Can I Say Yes?** sent `simulateCommitmentAction` (`POST /planner`, HTTP `200`), returned `Yes, it fits`, did not save the proposed commitment, and left the existing cloud schedule unchanged after reload.
-  - **Live checks intentionally not performed on `24ow4f7kn5`:** Stale-baseline live testing (existing cloud schedule was not naturally stale and was not altered) and persistent cloud-save testing (skipped to avoid modifying real account data).
-  - **Verified on earlier previews:** Current-week cutoff, unticked future blocked-time default, and 15-minute start alignment (`hokmvkziie`, e.g. historical audit example `1:43 PM → 1:45 PM`, plus `db lint`: `0` findings); authenticated cloud persistence/account flows and raw HTTP headers (`it5pfwrl6a`); direct `Missed` shortfall tracking, `Done` persistence, and Week Rescue Undo/Re-apply (`jquvd2klkp`).
+- **Repository:** `main` at `6bb2dc9e85b1c4ddc90c5e78883b17fbfb406cfc` (linked in **Hackathon Submission** above).
+- **Live Preview (`ohe0eqzrcv`, `ap-southeast-2`, branch `source-upload`, deployed from `6bb2dc9`):** backend **`READY`** (`/health` HTTP `200`), `1 applied, 0 pending` migrations (latest migration run: `SUCCEEDED`, `0 applied, 1 skipped`).
+  - **Verified live on `ohe0eqzrcv` (guest mode):** `/`, `/sign-in`, `/sign-up`, and `/planner` return HTTP `200`; `0` console/hydration/CSP/page errors; mobile `390×844` zero horizontal overflow; **Can I Say Yes?** executes browser-side with `0` network requests and verifies outside-availability overhang (`Yes, with trade-offs`), non-negotiable `ProtectedBreak` and fixed-commitment hard conflicts (`Can't fit cleanly`), exact `What moves` details, `Moves nothing`, verified `Better time` suggestions, single past-time alert, preview-only disclaimer, and zero persistence after reload; **Week Rescue** generates 3 plain-English options without raw `Cost score`.
+  - **Verified on earlier previews:** Authenticated cloud **Can I Say Yes?** smoke test (`24ow4f7kn5`, `authenticated_ready`, `simulateCommitmentAction` `POST /planner` HTTP `200`, unchanged after reload; stale-baseline live testing and persistent cloud-save testing intentionally not performed); current-week cutoff, unticked future blocked-time default, and 15-minute start alignment (`hokmvkziie`, e.g. historical audit example `1:43 PM → 1:45 PM`, plus `db lint`: `0` findings); authenticated cloud persistence/account flows and raw HTTP headers (`it5pfwrl6a`); direct `Missed` shortfall tracking, `Done` persistence, and Week Rescue Undo/Re-apply (`jquvd2klkp`).
 - **Proof Screenshots:** Nine screenshots (`01`–`09`) are committed under `docs/proof/`: Amplify skill installation (`01`), landing page (`02`), planner calendar (`03`), Week Rescue modal (`04`), earlier Amplify preview deployment (`05`), Week Rescue section (`06`), planner overview (`07`), the locally captured **Can I Say Yes?** modal with exact moved sessions and verified **Better time** suggestion (`08`), and genuine PowerShell proof of AWS Amplify skill usage (`09`).
-- **Locally integration-tested (including uncommitted Step 8.9.48 on top of `c650afe`):** `tsc --noEmit` (`0` errors) · `npm run lint` (`0` errors, `0` warnings) · `test:scheduler` **98/98** (25 suites) · `test:db` **26/26** (6 suites, including stale-baseline, fingerprint, timezone, isolation, and zero-write PostgreSQL 17 checks) · `npm run build` (passed). Clean-clone `tsc --noEmit` without `.next/` or `next-env.d.ts` was verified earlier at `96fc9c6`.
-- **Production:** Untouched (no URL, no active deployment, `Deploy on push` disabled). Pending items before any production launch: deploy Step 8.9.48 to preview if desired, upstream `better-auth` fix watch, optional nonce-based CSP, preview web access logging, and optional persistent cloud-save smoke check on a dedicated test account.
+- **Locally integration-tested (`6bb2dc9`):** `tsc --noEmit` (`0` errors) · `npm run lint` (`0` errors, `0` warnings) · `test:scheduler` **98/98** (25 suites) · `test:db` **26/26** (6 suites, including stale-baseline, fingerprint, timezone, isolation, and zero-write PostgreSQL 17 checks) · `npm run build` (passed). Clean-clone `tsc --noEmit` without `.next/` or `next-env.d.ts` was verified earlier at `96fc9c6`.
+- **Production:** Untouched (no URL, no active deployment, `Deploy on push` disabled). Pending items before any production launch: authenticated smoke check on `ohe0eqzrcv`, upstream `better-auth` fix watch, optional nonce-based CSP, preview web access logging, and optional persistent cloud-save smoke check on a dedicated test account.
 
 ---
 
 ## Documentation & License
 
 - [`docs/architecture/data-model.md`](docs/architecture/data-model.md) — Approved scheduling engine data model, balanced allocation, recovery cost formula, `ConstraintsFingerprint`, and Undo/Re-apply rules.
-- [`docs/submission/aws-builder-center-article.md`](docs/submission/aws-builder-center-article.md) — Draft AWS Builder Center article ready for manual publication.
+- [`docs/submission/aws-builder-center-article.md`](docs/submission/aws-builder-center-article.md) — Repository copy of the published AWS Builder Center article.
 - Licensed under the **MIT License** — see [LICENSE](LICENSE).
